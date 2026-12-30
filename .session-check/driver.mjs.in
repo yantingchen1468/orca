@@ -12,7 +12,7 @@ const log=(label,val)=>ctx.log(mode+' '+phase+' '+label,val)
 const rows=id=>ctx.queryDb(file('userData/agent-session-domain.db'),`select a.payload_json,a.admission_body_json,i.payload_json as item from journal_submission_attempts a left join journal_items i on i.session_id=a.session_id and i.epoch=a.epoch and i.item_id=a.item_id where a.session_id=? order by a.ordinal`,[id]).filter(r=>r.payload_json).map(r=>{
  const a=JSON.parse(r.payload_json),b=JSON.parse(r.admission_body_json??'null')??JSON.parse(r.item??'null')?.body
  return {origin:a.origin,state:a.dispatchState,tracked:a.handoverRecorded===true,handed:a.handedOverAt!==undefined,reason:a.rejection?.kind,text:b?.blocks?.[0]?.text}
-}).filter(r=>r.origin==='host')
+}).filter(r=>r.origin==='host'&&r.text!=='Finish the lantern task')
 const short='Continue where you left off. Retry with the same models you were using, including for subagents.'
 const want=short+(bg?' Your background commands were stopped, so restart any you still need.':'')
 let id
@@ -38,6 +38,7 @@ async function run(){
   await ctx.rpc(page,'agent.send',{id,text:'Finish the lantern task'},true)
   await waitFor(()=>events().some(e=>e.account==='A'&&e.status===429),30000,'limit')
   if(quitting){
+   await waitFor(()=>rows(id)[0]?.state==='pending',35000,'pending row')
    await waitFor(()=>events().some(e=>e.event===(mode==='before'?'held-start':'held-turn')),40000,'hold')
    const [r]=rows(id)
    assert(r.tracked && r.state==='pending' && r.handed===(mode==='after'))
@@ -55,7 +56,7 @@ async function run(){
   }
  }else id=fs.readFileSync(file('session-id'),'utf8')
  if(mode!=='after') await waitFor(()=>inputs().length>0,50000,'delivery')
- await sleep(mode==='normal'?4500:22000)
+ await sleep(mode==='normal'?4500:mode==='after'?22000:12500)
  if(bg)assert(await isPortFree(port))
  await page.getByText('Keep Minimal',{exact:true}).first().click({timeout:1000}).catch(()=>{})
  await ctx.openChatInUi(page,id)

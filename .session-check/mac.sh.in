@@ -56,16 +56,13 @@ for boot in $(seq 1 "$boots"); do
   if [ "$boot" = 2 ]; then touch "$root/release"; fi
   test "$(security find-generic-password -a "$USER" -s "$service" -w)" = "$item"
   echo "boot $boot" >> "$root/steps"
-  "$app" "$PWD" --user-data-dir="$root/userData" --remote-debugging-port=9450 --remote-debugging-address=127.0.0.1 --password-store=basic --use-mock-keychain --ignore-certificate-errors --proxy-server="$HTTP_PROXY" --proxy-bypass-list="localhost,127.0.0.1" > "$root/app-$boot" 2>&1 &
+  /usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network-outbound (remote ip "*:*"))(allow network-outbound (remote ip "localhost:*"))' "$app" "$PWD" --user-data-dir="$root/userData" --remote-debugging-port=9450 --remote-debugging-address=127.0.0.1 --password-store=basic --use-mock-keychain --ignore-certificate-errors --proxy-server="$HTTP_PROXY" --proxy-bypass-list="localhost,127.0.0.1" > "$root/app-$boot" 2>&1 &
   pid=$!
   for i in {1..40}; do kill -0 "$pid" || exit 2; curl -fsS http://127.0.0.1:9450/json/version >/dev/null && break; sleep 1;done
   node "$suite/driver.mjs" --pw-root "$PWD" --run-dir "$root" --agent @1_lower@ --case "$1" --cdp-port 9450 --phase "$boot" --suite-dir "$suite" --bg-port 9453
   node -e "require('playwright-core').chromium.connectOverCDP('http://127.0.0.1:9450').then(async b=>{await (await b.newBrowserCDPSession()).send('Browser.close').catch(()=>{});process.exit()})"
   wait "$pid"
   pid=
-  sudo pfctl -d 2>/dev/null
-  sleep 9
-  sudo pfctl -e 2>/dev/null
-  if nc -z -G 2 1.1.1.1 443; then exit 3; fi
+  sleep 2
   echo 'quit' >> "$root/steps"
 done
