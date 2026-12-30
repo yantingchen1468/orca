@@ -2,9 +2,10 @@ import type { PtyCellSize } from '../../../shared/terminal/pty/pty-cell-size'
 import type { TuiAgent } from '../../../shared/agent-launch/catalog/tui-agent'
 import type { PtyOwnerBackend } from '../../../shared/terminal/pty/lifecycle/pty-owner-backend'
 import { buildFreshShellViewportSequence } from '../../../shared/terminal/viewport/terminal-fresh-shell-viewport'
+import { isRecord } from '#shared/validation/record'
 import { HeadlessEmulator } from '../emulation/headless-emulator'
 import type { DaemonLaunchNote } from '../protocol/daemon-launch-note-protocol'
-import type { PendingOutputRecord } from '../protocol/daemon-rpc-contract'
+import type { PendingOutputRecord, PendingOutputTail } from '../protocol/daemon-rpc-contract'
 import type { RustPtySubprocessMeta } from './session-subprocess-handle'
 import type {
   BaseVisibleProjectionSnapshot,
@@ -31,6 +32,8 @@ export type OutputPlaneHandoverState = {
   pendingOutputRecords: PendingOutputRecord[]
   pendingOutputSeq: number
   pendingOutputOverflowed: boolean
+  /** What an overflow kept; older daemons omit it, and so does a bundle it does not fit. */
+  pendingOutputTail?: PendingOutputTail
   historySeeded?: boolean
   historySeedShellPosition?: string
 }
@@ -74,6 +77,7 @@ export type OutputPlaneHandoverHydration = {
   pendingOutputRecords: PendingOutputRecord[]
   pendingOutputSeq: number
   pendingOutputOverflowed: boolean
+  pendingOutputTail?: PendingOutputTail
   historySeeded?: boolean
   historySeedShellPosition?: string
 }
@@ -112,6 +116,34 @@ export function deserializeSuspendedCheckpoint(
   }
 }
 
+function isPendingOutputRecord(value: unknown): value is PendingOutputRecord {
+  if (!isRecord(value)) {
+    return false
+  }
+  return (
+    value.kind === 'clear' ||
+    (value.kind === 'output' && typeof value.data === 'string') ||
+    (value.kind === 'resize' && Number.isInteger(value.cols) && Number.isInteger(value.rows))
+  )
+}
+
+/** Hydration must not throw over it: that would cost the session its whole screen. */
+function isPendingOutputTail(value: unknown): value is PendingOutputTail {
+  if (!isRecord(value) || !isRecord(value.base) || !Array.isArray(value.records)) {
+    return false
+  }
+  const { base } = value
+  return (
+    typeof base.snapshotAnsi === 'string' &&
+    typeof base.scrollbackAnsi === 'string' &&
+    typeof base.rehydrateSequences === 'string' &&
+    isRecord(base.modes) &&
+    Number.isInteger(base.cols) &&
+    Number.isInteger(base.rows) &&
+    value.records.every(isPendingOutputRecord)
+  )
+}
+
 export function hydrateOutputPlaneHandoverState(
   serialized: OutputPlaneHandoverState
 ): OutputPlaneHandoverHydration {
@@ -122,6 +154,9 @@ export function hydrateOutputPlaneHandoverState(
     pendingOutputRecords: serialized.pendingOutputRecords,
     pendingOutputSeq: serialized.pendingOutputSeq,
     pendingOutputOverflowed: serialized.pendingOutputOverflowed,
+    ...(serialized.pendingOutputOverflowed && isPendingOutputTail(serialized.pendingOutputTail)
+      ? { pendingOutputTail: serialized.pendingOutputTail }
+      : {}),
     historySeeded: serialized.historySeeded,
     historySeedShellPosition: serialized.historySeedShellPosition
   }
@@ -176,6 +211,7 @@ export function buildOutputPlaneHandoverState(params: {
   pendingOutputRecords: readonly PendingOutputRecord[]
   pendingOutputSeq: number
   pendingOutputOverflowed: boolean
+  pendingOutputTail?: PendingOutputTail | undefined
   historySeeded?: boolean
   historySeedShellPosition?: string
 }): OutputPlaneHandoverState | null {
@@ -189,6 +225,7 @@ export function buildOutputPlaneHandoverState(params: {
     pendingOutputRecords: params.pendingOutputRecords.slice(),
     pendingOutputSeq: params.pendingOutputSeq,
     pendingOutputOverflowed: params.pendingOutputOverflowed,
+    ...(params.pendingOutputTail ? { pendingOutputTail: params.pendingOutputTail } : {}),
     ...(params.historySeeded !== undefined ? { historySeeded: params.historySeeded } : {}),
     ...(params.historySeedShellPosition !== undefined
       ? { historySeedShellPosition: params.historySeedShellPosition }

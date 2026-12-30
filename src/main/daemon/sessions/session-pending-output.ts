@@ -1,5 +1,9 @@
 import { jsonBytes, REPLY_MAX_BYTES } from '../emulation/reply-sized-snapshot'
-import type { PendingOutputRecord, TakePendingOutputResult } from '../protocol/daemon-rpc-contract'
+import type {
+  PendingOutputRecord,
+  PendingOutputTail,
+  TakePendingOutputResult
+} from '../protocol/daemon-rpc-contract'
 import type { TerminalSnapshot } from '../protocol/terminal-snapshot'
 
 const PENDING_OUTPUT_MAX_BYTES = 2 * 1024 * 1024
@@ -34,9 +38,14 @@ export class SessionPendingOutputBuffer {
     pendingOutputRecords: readonly PendingOutputRecord[]
     pendingOutputSeq: number
     pendingOutputOverflowed: boolean
+    pendingOutputTail?: PendingOutputTail
   }): void {
     this.clear()
-    this.newest.records = state.pendingOutputRecords.slice()
+    const { base, records } = state.pendingOutputTail ?? {
+      base: null,
+      records: state.pendingOutputRecords
+    }
+    this.newest = { base, records: records.slice(), bytes: 0 }
     for (const r of this.newest.records) {
       this.newest.bytes += r.kind === 'output' ? r.data.length : 8
     }
@@ -77,7 +86,7 @@ export class SessionPendingOutputBuffer {
       ? takeSnapshot(() => jsonBytes([this.records, releasedHeldBytes]))
       : null
     const { records, overflowed } = this
-    const overflowTail = overflowed && wantsOverflowTail ? this.keptTail() : undefined
+    const overflowTail = wantsOverflowTail ? this.overflowTail : undefined
     this.clear()
     if (includeSnapshot || records.length > 0) {
       this.seq += 1
@@ -115,8 +124,12 @@ export class SessionPendingOutputBuffer {
     }
   }
 
-  private keptTail(): TakePendingOutputResult['overflowTail'] {
+  /** The output kept from an overflow, with the screen it continues from. */
+  get overflowTail(): PendingOutputTail | undefined {
     const { older, newest } = this
+    if (!this.overflowed) {
+      return undefined
+    }
     if (older?.base) {
       return { base: older.base, records: [...older.records, ...newest.records] }
     }

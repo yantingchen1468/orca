@@ -27,9 +27,9 @@ import {
   isHandoverPathInsideDir,
   isValidHandoverRecord,
   validateHandoverBundle,
-  writeAllHandoverText,
   type TerminalHostHandoverBundle
 } from './terminal-host-handover-bundle'
+import { writeHandoverBundle } from './terminal-host-handover-bundle-writer'
 
 export type { TerminalHostHandoverBundle }
 
@@ -110,19 +110,12 @@ export async function exportTerminalHostHandover(
       .map((s) => s.sessionId)
   }
   const handle = await open(bundlePath, 'w', 0o600)
-  let exportedCount = 0
   try {
-    await writeAllHandoverText(handle, `${JSON.stringify(header)}\n`)
-    for (const session of liveSessions) {
-      const record = await session.exportHandoverRecord()
-      if (!record) {
-        await handle.close().catch(() => {})
-        await removeExportedBundle(bundlePath)
-        await rustClient.abortHandover()
-        return { ok: false, reason: 'session_export_incomplete' }
-      }
-      await writeAllHandoverText(handle, `${JSON.stringify(record)}\n`)
-      exportedCount += 1
+    if (!(await writeHandoverBundle(handle, header, liveSessions))) {
+      await handle.close().catch(() => {})
+      await removeExportedBundle(bundlePath)
+      await rustClient.abortHandover()
+      return { ok: false, reason: 'session_export_incomplete' }
     }
   } catch (error) {
     await handle.close().catch(() => {})
@@ -138,7 +131,7 @@ export async function exportTerminalHostHandover(
     ok: true,
     ...(fenced ? { handoverId } : {}),
     bundlePath,
-    exportedCount,
+    exportedCount: liveSessions.length,
     rustHostEndpoint: rustClient.endpoint
   }
 }
