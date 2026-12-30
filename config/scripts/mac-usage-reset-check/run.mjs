@@ -77,6 +77,7 @@ async function launch(p) {
     page.setDefaultTimeout(12000); const s = await page.context().newCDPSession(page); await s.send('Emulation.setDeviceMetricsOverride', { width: 1400, height: 900, deviceScaleFactor: 1, mobile: false }); await s.send('Emulation.setFocusEmulationEnabled', { enabled: true })
     page.qaId = null; const mark = 'w' + Math.random().toString(36).slice(2); await page.evaluate((m) => { window.qaMark = m }, mark)
     page.qaId = await until(() => app.main.run(`(async()=>{const e=process.getBuiltinModule('module').createRequire(${JSON.stringify(root + '/x.js')})('electron');for(const w of e.BrowserWindow.getAllWindows())if(await w.webContents.executeJavaScript('window.qaMark').catch(()=>0)===${JSON.stringify(mark)})return w.webContents.id;return 0})()`), 10000, 'window id')
+    await page.evaluate(() => window.__store.getState().refreshRateLimits()); await until(() => page.evaluate(() => window.__store.getState().rateLimits.codex?.status === 'ok'), 30000, 'first usage reading')
     page.frame = async (name) => { let f = null; const on = (x) => { f = x; s.send('Page.screencastFrameAck', { sessionId: x.sessionId }).catch(() => {}) }; s.on('Page.screencastFrame', on); await s.send('Page.startScreencast', { format: 'png' }); await sleep(600); await s.send('Page.stopScreencast'); s.off('Page.screencastFrame', on); if (f) fs.writeFileSync(path.join(p.dir, name + '.png'), Buffer.from(f.data, 'base64')) }
     return page }
   app.hold = (page) => app.main.run(`qaHold(${page.qaId})`); app.release = (page) => app.main.run(`qaRelease(${page.qaId})`)
@@ -152,13 +153,14 @@ const cases = {
   async automatic(at) {
     const p = makeProfile(at, ['ada', 'bo'], 'ada', 'sid', { automaticAccountSwitching: true }); const r = reading(p); r.ada.chatStops = true; r.bo.session = 100 - 60; fs.writeFileSync(at + '/readings.json', JSON.stringify(r))
     const app = await launch(p), page = await app.window(); await addProject(page, p.repo)
-    await page.evaluate(() => window.api.codexAccounts.list())
-    await page.getByRole('button', { name: /new tab/i }).first().click(); await menu(page).first().waitFor(); await menu(page).first().getByRole('menuitem', { name: /codex/i }).first().click()
-    const box = page.locator('.ProseMirror').last(); await box.waitFor({ timeout: 30000 }); await box.click(); await page.keyboard.type('Say hello')
-    // The question opens first, then the message goes out and the account runs dry behind it.
-    await page.evaluate(() => { window.qaEnter = document.activeElement })
+    fs.writeFileSync(at + '/hold-chat', ''); await page.evaluate(() => window.api.settings.set({ agentDefaultSurface: 'chat', agentDefaultSurfaceChosen: true, nativeChatProviders: { codex: true } })); await sleep(3000)
+    await until(async () => { if (await menu(page).count()) return true; await page.getByRole('button', { name: 'New tab', exact: true }).first().click({ timeout: 1500 }).catch(() => {}); await sleep(500); return await menu(page).count() }, 15000, 'new tab menu')
+    const items = menu(page).first().getByRole('menuitem'), names = (await items.allInnerTexts()).map((t) => t.replace(/\s+/g, ' ').trim()); console.log('   new tab menu:', JSON.stringify(names)); await page.frame('new-tab-menu')
+    const pick = names.findIndex((n) => /codex.*chat|chat.*codex/i.test(n)); await items.nth(pick >= 0 ? pick : names.findIndex((n) => /^codex/i.test(n))).click()
+    const box = page.locator('.ProseMirror').last(); await box.waitFor({ timeout: 30000 }); await box.click(); await page.keyboard.type('Say hello'); await page.keyboard.press('Enter'); await until(() => lines(at + '/events.jsonl').some((e) => e.action === 'chat'), 30000, 'message reached Codex')
+    // The question opens first, then the account runs dry behind it.
     await rowFor(page, 'ada'); await openConfirm(page); await app.hold(page)
-    await page.evaluate(() => window.qaEnter.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true, cancelable: true })))
+    fs.rmSync(at + '/hold-chat')
     await until(async () => await hostActive(page) === 'bo', 60000, 'automatic switch'); await sleep(1500)
     await staleClick('automatic switch', app, page, 'ada', 'bo'); await until(() => lines(at + '/events.jsonl').some((e) => e.action === 'chat' && e.id === 'bo'), 40000, 'chat goes on').then(() => ok('automatic switch: the chat went on with the next account', true), () => ok('automatic switch: the chat went on with the next account', false, 'no'))
     await rowFor(page, 'bo'); ok('automatic switch: the list shows the right account', true); await page.frame('automatic-after')
@@ -174,7 +176,7 @@ const cases = {
   },
   async 'two-windows'(at) {
     const p = makeProfile(at, ['ada', 'bo'], 'ada', 'sid'), app = await launch(p), first = await app.window(); await addProject(first, p.repo)
-    await first.evaluate(async () => { const s = window.__store.getState(), item = { kind: 'workspace', hostId: 'local', workspaceKey: 'worktree:' + s.activeWorktreeId }; const r = await window.api.runtime.call({ method: 'window.claim', params: { item, target: 'new-window', cause: 'user', select: true } }); if (!r?.result?.ok) throw new Error('second window: ' + JSON.stringify(r)) })
+    await first.evaluate(async () => { const s = window.__store.getState(), item = { kind: 'workspace', hostId: 'local', workspaceKey: s.activeWorktreeId }; const r = await window.api.runtime.call({ method: 'window.claim', params: { item, target: 'new-window', cause: 'user', select: true } }); if (!r?.result?.ok) throw new Error('second window: ' + JSON.stringify(r)) })
     const second = await app.window([first])
     const opened = await first.locator('[data-usage-trigger]').count(); console.log('   usage button in the first window:', opened)
     const [viewer, switcher] = opened ? [first, second] : [second, first]

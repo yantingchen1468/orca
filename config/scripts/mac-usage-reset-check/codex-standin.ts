@@ -49,6 +49,7 @@ runCodex({
         log({ action: 'chat', id, stopped: !!stopped })
         wire.openTurn(message)
         await sleep(300)
+        while (stopped && flag('hold-chat')) await sleep(40)
         if (stopped) { const all = read(); all[id].session = 100; writeFileSync(file, JSON.stringify(all)) }
         else { const t = wire.main.text(); t.append(`Answered on ${id}`); t.end() }
         wire.closeTurn(stopped ? { outcome: 'failed', failure: 'usage-limit' } : { outcome: 'completed' })
