@@ -1,0 +1,62 @@
+name: Mac usage reset check
+on:
+  push:
+    branches: [mac-usage-reset-check]
+permissions:
+  contents: read
+concurrency:
+  group: mac-usage-reset-check
+  cancel-in-progress: true
+jobs:
+  check:
+    runs-on: macos-15
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - side: pr
+            ref: ad536ed9a5df784891e29389a89f6b7e4570ec98
+            cases: ''
+          - side: base
+            ref: b3d6fdb073d
+            cases: normal,hand,automatic,system-stale,two-windows
+    env:
+      ORCA_BACKGROUND_LAUNCH: '1'
+      ORCA_BUILD_OUTPUT_CACHE: '0'
+      ORCA_TELEMETRY_DISABLED: '1'
+      VITE_EXPOSE_STORE: 'true'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Stage the driver
+        run: |
+          cp -R config/scripts/mac-usage-reset-check "$RUNNER_TEMP/driver"
+          git checkout --detach ${{ matrix.ref }}
+          git rev-parse HEAD
+      - uses: ./.github/actions/install-node-dependencies
+        with:
+          native-runtime: electron
+          cache-pnpm-store: 'false'
+          persist-native-cache: 'false'
+      - name: Build
+        run: pnpm run build:electron-vite --mode e2e > "$RUNNER_TEMP/build.log" 2>&1 || { tail -45 "$RUNNER_TEMP/build.log"; exit 1; }
+      - name: Run
+        run: |
+          mkdir -p "$RUNNER_TEMP/r"
+          node "$RUNNER_TEMP/driver/prep.mjs" . "$RUNNER_TEMP/r/prepared-${{ matrix.side }}"
+          node "$RUNNER_TEMP/driver/run.mjs" . "$RUNNER_TEMP/r" ${{ matrix.side }} ${{ matrix.cases }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: result-${{ matrix.side }}
+          include-hidden-files: false
+          path: |
+            ${{ runner.temp }}/r/result-*.json
+            ${{ runner.temp }}/r/*/*/*.png
+            ${{ runner.temp }}/r/*/*/*.jsonl
+            ${{ runner.temp }}/r/*/*/*/*.jsonl
+            ${{ runner.temp }}/r/*/*/*/*.png
+            ${{ runner.temp }}/r/*/*/app.log
