@@ -1,0 +1,3402 @@
+name: Windows terminal check
+on:
+  push:
+    branches: [win-terminal-check]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: 'c1 c2 c3'
+            need_old: '0'
+          - group: 'c4 c5 c6'
+            need_old: '0'
+          - group: 'c7 c8 c9'
+            need_old: '0'
+          - group: 'c10 usage'
+            need_old: '0'
+          - group: 'h1 h3'
+            need_old: '1'
+          - group: 'h2'
+            need_old: '1'
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Verify package
+        shell: pwsh
+        env:
+          NEED_OLD: ${{ matrix.need_old }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path evidence | Out-Null
+          function Get-Sha512Base64([string]$p) {
+            $alg = [System.Security.Cryptography.SHA512]::Create()
+            $fs = [System.IO.File]::OpenRead($p)
+            try { return [Convert]::ToBase64String($alg.ComputeHash($fs)) }
+            finally { $fs.Dispose(); $alg.Dispose() }
+          }
+          function Unpack-And-Verify([string]$urlBase, [string]$expectedSha256, [string]$outDir, [string]$label) {
+            $exe = "$label-setup.exe"
+            $yml = "$label-latest.yml"
+            & curl.exe -fsSL --retry 3 "$urlBase/latest.yml" -o $yml
+            if ($LASTEXITCODE -ne 0) { throw "download $label latest.yml failed" }
+            & curl.exe -fsSL --retry 3 "$urlBase/orca-windows-setup.exe" -o $exe
+            if ($LASTEXITCODE -ne 0) { throw "download $label setup failed" }
+            $actual256 = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual256 -ne $expectedSha256.ToLowerInvariant()) {
+              throw "$label SHA256 mismatch: expected $expectedSha256 got $actual256"
+            }
+            $ymlText = Get-Content -LiteralPath $yml -Raw
+            $m512 = [regex]::Match($ymlText, '(?m)^sha512:\s*(\S+)')
+            if (!$m512.Success) { throw "$label sha512 missing in latest.yml" }
+            $actual512 = Get-Sha512Base64 (Resolve-Path $exe).Path
+            if ($actual512 -ne $m512.Groups[1].Value.Trim()) {
+              throw "$label SHA512 mismatch"
+            }
+            $z = 'C:\Program Files\7-Zip\7z.exe'
+            New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+            & $z x -y "-o$outDir" $exe | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "7z outer extract $label failed" }
+            $nested = Join-Path $outDir '$PLUGINSDIR\app-64.7z'
+            if (!(Test-Path (Join-Path $outDir 'Orca.exe')) -and (Test-Path $nested)) {
+              & $z x -y "-o$outDir" $nested | Out-Null
+              if ($LASTEXITCODE -ne 0) { throw "7z inner extract $label failed" }
+            }
+            $orca = (Resolve-Path (Join-Path $outDir 'Orca.exe')).Path
+            $hostBin = (Get-ChildItem -Path $outDir -Recurse -Filter 'orca-terminal-host.exe' | Select-Object -First 1).FullName
+            if (!$hostBin) { throw "$label orca-terminal-host.exe missing" }
+            $host256 = (Get-FileHash -LiteralPath $hostBin -Algorithm SHA256).Hash.ToLowerInvariant()
+            $vi = (Get-Item -LiteralPath $orca).VersionInfo
+            $sig = Get-AuthenticodeSignature -LiteralPath $orca
+            $setupSig = Get-AuthenticodeSignature -LiteralPath $exe
+            $rec = "$label sha256=$actual256 sha512=$actual512 fileVer=$($vi.FileVersion) prodVer=$($vi.ProductVersion) setupSig=$($setupSig.Status) appSig=$($sig.Status) hostSha256=$host256"
+            Add-Content -Path evidence\checksum.txt -Value $rec
+            return @{ orca = $orca; host = $hostBin; prodVer = $vi.ProductVersion; fileVer = $vi.FileVersion }
+          }
+
+          $v = '1.4.328-hourly.202612300801'
+          $cur = Unpack-And-Verify "https://github.com/stablyai/orca-hourly/releases/download/v$v" 'e5656d581b77bd4e1dd83adf5459f6a85e705081a5e7f46bdf710fab69bd3e0d' 'pkg' 'current'
+          Set-Content -Path evidence\version.txt -Value "expected=$v prodVer=$($cur.prodVer) fileVer=$($cur.fileVer)"
+          Add-Content -Path $env:GITHUB_ENV -Value "ORCA_BIN=$($cur.orca)"
+          Add-Content -Path $env:GITHUB_ENV -Value "TERM_HOST_BIN=$($cur.host)"
+
+          if ($env:NEED_OLD -eq '1') {
+            $prev = Unpack-And-Verify 'https://github.com/stablyai/orca/releases/download/v1.4.327' '6a28720fcc6c147d77760b6a1737f7894b121107bdfa073e88977d9d0d021b80' 'previous' 'previous'
+            Set-Content -Path evidence\previous.txt -Value "expected=1.4.327 prodVer=$($prev.prodVer) fileVer=$($prev.fileVer)"
+            Add-Content -Path $env:GITHUB_ENV -Value "PREV_ORCA_BIN=$($prev.orca)"
+            Add-Content -Path $env:GITHUB_ENV -Value "PREV_TERM_HOST_BIN=$($prev.host)"
+          }
+
+          & npm install --no-fund --no-audit --ignore-scripts playwright-core@1.66.1 @openai/codex@0.177.3
+          if ($LASTEXITCODE -ne 0) { throw 'npm install failed' }
+          $codexExe = (Get-ChildItem -Path node_modules\@openai -Recurse -Filter 'codex.exe' | Select-Object -First 1).FullName
+          if (!$codexExe) { throw 'codex.exe not found in npm package' }
+          $codexVer = (& $codexExe --version) -join ' '
+          Add-Content -Path evidence\version.txt -Value "codex=$codexVer"
+          Add-Content -Path $env:GITHUB_ENV -Value "CODEX_BIN_DIR=$(Split-Path -Parent $codexExe)"
+      - name: Prepare terminal fixture
+        shell: bash
+        run: |
+          cat >> prepare-run.mjs <<'END_FIXTURE'
+          #!/usr/bin/env node
+          import { execFileSync } from 'node:child_process'
+          import { existsSync, lstatSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs'
+          import { join, resolve } from 'node:path'
+
+          const positional = []
+          let homeDirOverride = null
+          let userDataOverride = null
+          let repoDirOverride = null
+          let autoSwitchOn = false
+          let shareHistory = true
+          let initialAccount = 'fake-acct-a'
+
+          for (let i = 2; i < process.argv.length; i += 1) {
+            const a = process.argv[i]
+            if (a === '--home-dir') homeDirOverride = process.argv[++i]
+            else if (a === '--user-data-dir') userDataOverride = process.argv[++i]
+            else if (a === '--repo-dir') repoDirOverride = process.argv[++i]
+            else if (a === '--auto-switch-on') autoSwitchOn = true
+            else if (a === '--share-off') shareHistory = false
+            else if (a === '--initial-account') initialAccount = process.argv[++i] === 'null' ? null : process.argv[i]
+            else positional.push(a)
+          }
+
+          const [runDirArg, portArg] = positional
+          if (!runDirArg || !portArg) {
+            console.error('Usage: node prepare-run.mjs <runDir> <mockPort> [options]')
+            process.exit(2)
+          }
+
+          const runDir = resolve(runDirArg)
+          const mockPort = Number(portArg)
+          const homeDir = homeDirOverride ? resolve(homeDirOverride) : join(runDir, 'home')
+          const userData = userDataOverride ? resolve(userDataOverride) : join(runDir, 'userData')
+          const repoDir = repoDirOverride ? resolve(repoDirOverride) : join(homeDir, 'sample-repo')
+          const wsDir = join(runDir, 'workspaces')
+          const tmpDir = join(runDir, 'tmp')
+          const emptyGitConfig = join(runDir, 'empty.gitconfig')
+
+          if (existsSync(join(userData, 'orca-data.json'))) {
+            throw new Error(`Refusing to reuse existing userData: ${userData}`)
+          }
+
+          mkdirSync(runDir, { recursive: true })
+          writeFileSync(emptyGitConfig, '')
+          for (const d of [
+            homeDir,
+            join(homeDir, '.codex'),
+            join(homeDir, '.claude'),
+            join(homeDir, '.config'),
+            join(homeDir, '.local', 'share'),
+            join(homeDir, '.local', 'state'),
+            join(homeDir, '.cache'),
+            join(homeDir, 'AppData', 'Roaming'),
+            join(homeDir, 'AppData', 'Local'),
+            userData,
+            repoDir,
+            wsDir,
+            tmpDir
+          ]) {
+            if (existsSync(d) && lstatSync(d).isSymbolicLink()) {
+              throw new Error(`Refusing to write through link: ${d}`)
+            }
+            mkdirSync(d, { recursive: true })
+          }
+
+          const gitEnv = {
+            ...process.env,
+            HOME: homeDir,
+            USERPROFILE: homeDir,
+            GIT_CONFIG_GLOBAL: emptyGitConfig,
+            GIT_CONFIG_NOSYSTEM: '1'
+          }
+          writeFileSync(join(repoDir, 'README.md'), '# Sample Repo\n\nTemporary repository for terminal checks.\n')
+          execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: repoDir, env: gitEnv })
+          execFileSync('git', ['config', 'user.name', 'Check User'], { cwd: repoDir, env: gitEnv })
+          execFileSync('git', ['config', 'user.email', 'check@example.invalid'], { cwd: repoDir, env: gitEnv })
+          execFileSync('git', ['add', 'README.md'], { cwd: repoDir, env: gitEnv })
+          execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: repoDir, env: gitEnv })
+
+          function makeFakeCodexJwt(email, sub, provId) {
+            const b64u = (obj) => Buffer.from(JSON.stringify(obj)).toString('base64url')
+            const now = Math.floor(Date.now() / 1000)
+            const header = { alg: 'none', typ: 'JWT' }
+            const payload = {
+              email,
+              email_verified: true,
+              sub,
+              iat: now - 60,
+              exp: now + 30 * 86400,
+              'https://api.openai.com/auth': {
+                chatgpt_account_id: provId,
+                chatgpt_plan_type: 'plus',
+                chatgpt_user_id: sub,
+                user_id: sub
+              },
+              'https://api.openai.com/profile': { email, email_verified: true }
+            }
+            return `${b64u(header)}.${b64u(payload)}.synthetic_sig_${provId}`
+          }
+
+          const codexConfigToml = `model = "gpt-5.4"
+          cli_auth_credentials_store = "file"
+          model_provider = "mock"
+          chatgpt_base_url = "http://127.0.0.1:${mockPort}/backend-api"
+          approval_policy = "never"
+          sandbox_mode = "danger-full-access"
+          check_for_update_on_startup = false
+
+          [features]
+          apps = false
+
+          [model_providers.mock]
+          name = "Mock"
+          base_url = "http://127.0.0.1:${mockPort}/v1"
+          env_key = "MOCK_OPENAI_KEY"
+          wire_api = "responses"
+          supports_websockets = false
+          env_http_headers = { "x-check-codex-home" = "CODEX_HOME" }
+
+          [projects.${JSON.stringify(repoDir)}]
+          trust_level = "trusted"
+          `
+
+          const sysJwt = makeFakeCodexJwt('system@example.invalid', 'user_fake_system', 'acct_fake_system')
+          writeFileSync(join(homeDir, '.codex', 'config.toml'), codexConfigToml)
+          writeFileSync(
+            join(homeDir, '.codex', 'auth.json'),
+            JSON.stringify(
+              {
+                auth_mode: 'chatgpt',
+                OPENAI_API_KEY: null,
+                tokens: {
+                  id_token: sysJwt,
+                  access_token: sysJwt,
+                  refresh_token: 'fake-refresh-system-unique',
+                  account_id: 'acct_fake_system'
+                },
+                last_refresh: new Date().toISOString()
+              },
+              null,
+              2
+            )
+          )
+
+          const nowMs = Date.now()
+          const codexDefs = [
+            { id: 'fake-acct-a', email: 'alpha@example.invalid', provId: 'acct_fake_a', label: 'alpha@example.invalid' },
+            { id: 'fake-acct-b', email: 'beta@example.invalid', provId: 'acct_fake_b', label: 'beta@example.invalid' },
+            { id: 'fake-acct-c', email: 'gamma@example.invalid', provId: 'acct_fake_c', label: 'gamma@example.invalid' },
+            { id: 'fake-acct-d', email: 'delta@example.invalid', provId: 'acct_fake_d', label: 'delta@example.invalid' }
+          ]
+
+          const codexManagedAccounts = codexDefs.map(({ id, email, provId, label }, i) => {
+            const managedHomePath = join(userData, 'codex-accounts', id, 'home')
+            mkdirSync(managedHomePath, { recursive: true })
+            writeFileSync(join(managedHomePath, '.orca-managed-home'), `${id}\n`)
+            const jwt = makeFakeCodexJwt(email, `user_${id}`, provId)
+            writeFileSync(
+              join(managedHomePath, 'auth.json'),
+              JSON.stringify(
+                {
+                  auth_mode: 'chatgpt',
+                  OPENAI_API_KEY: null,
+                  tokens: {
+                    id_token: jwt,
+                    access_token: jwt,
+                    refresh_token: `fake-refresh-${id}`,
+                    account_id: provId
+                  },
+                  last_refresh: new Date().toISOString()
+                },
+                null,
+                2
+              )
+            )
+            writeFileSync(join(managedHomePath, 'config.toml'), codexConfigToml)
+            return {
+              id,
+              email,
+              displayName: label,
+              managedHomePath,
+              managedHomeRuntime: 'host',
+              providerAccountId: provId,
+              workspaceAccountId: provId,
+              workspaceLabel: 'Plus',
+              chatgptUser: { id: `user_${id}` },
+              createdAt: nowMs - 120_000 + i,
+              updatedAt: nowMs - 120_000 + i,
+              lastAuthenticatedAt: nowMs - 120_000 + i
+            }
+          })
+
+          const settings = {
+            workspaceDir: wsDir,
+            agentStatusHooksEnabled: true,
+            claudeOAuthUsageEnabled: false,
+            codexShareHistoryAcrossAccounts: shareHistory,
+            automaticAccountSwitching: autoSwitchOn,
+            automaticUpdateMode: 'off',
+            automaticUpdates: false,
+            checkAgentCliUpdates: false,
+            nativeChatProviders: { claude: false, codex: false, antigravity: false },
+            telemetry: {
+              optedIn: false,
+              installId: '00000000-0000-4000-8000-000000000000',
+              existedBeforeTelemetryRelease: false
+            },
+            automaticAccountSwitchFloors: {
+              codex: nowMs - 60_000,
+              claude: nowMs - 60_000,
+              antigravity: nowMs - 60_000
+            },
+            codexManagedAccounts,
+            activeCodexManagedAccountId: initialAccount,
+            activeCodexManagedAccountIdsByRuntime: { host: initialAccount, wsl: {} },
+            providerAccountOrder: {
+              codex: codexManagedAccounts.map((a) => a.id)
+            }
+          }
+
+          const orcaData = {
+            settings,
+            onboarding: { flowVersion: 4, closedAt: 1, outcome: 'completed', lastCompletedStep: 5 },
+            ui: {
+              contextualToursAutoEligible: false,
+              usagePercentageDisplayChangeNoticeDismissed: true
+            }
+          }
+
+          writeFileSync(join(userData, 'orca-data.json'), JSON.stringify(orcaData, null, 2))
+          writeFileSync(join(userData, 'settings.json'), JSON.stringify(settings, null, 2))
+
+          console.log(
+            JSON.stringify(
+              {
+                runDir: realpathSync(runDir),
+                homeDir: realpathSync(homeDir),
+                userData: realpathSync(userData),
+                repoDir: realpathSync(repoDir),
+                tmpDir: realpathSync(tmpDir),
+                mockPort,
+                autoSwitchOn,
+                shareHistory,
+                initialAccount
+              },
+              null,
+              2
+            )
+          )
+          END_FIXTURE
+      - name: Prepare terminal fixture
+        shell: bash
+        run: |
+          cat >> limit-server.mjs <<'END_FIXTURE'
+          #!/usr/bin/env node
+          import http from 'node:http'
+          import { appendFileSync, existsSync, readFileSync } from 'node:fs'
+
+          const [portArg, flagPath, logPath] = process.argv.slice(2)
+          if (!portArg || !flagPath || !logPath) {
+            console.error('Usage: node limit-server.mjs <port> <flagPath> <logPath>')
+            process.exit(2)
+          }
+          const port = Number(portArg)
+          const BASE_RESET_AT = Math.floor(Date.now() / 1000) + 3600
+
+          function logEntry(entry) {
+            appendFileSync(logPath, `${JSON.stringify({ at: new Date().toISOString(), ...entry })}\n`)
+          }
+
+          function decodeJwtPayload(token) {
+            const parts = String(token || '').split('.')
+            if (parts.length !== 3) return null
+            try {
+              return JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'))
+            } catch {
+              return null
+            }
+          }
+
+          function classifyTag(raw) {
+            if (!raw || typeof raw !== 'string') return null
+            const s = raw.toLowerCase().replaceAll('\\', '/')
+            if (s.includes('fake-acct-a') || s.includes('acct_fake_a') || s.includes('alpha@example.invalid')) return 'A'
+            if (s.includes('fake-acct-b') || s.includes('acct_fake_b') || s.includes('beta@example.invalid')) return 'B'
+            if (s.includes('fake-acct-c') || s.includes('acct_fake_c') || s.includes('gamma@example.invalid')) return 'C'
+            if (s.includes('fake-acct-d') || s.includes('acct_fake_d') || s.includes('delta@example.invalid')) return 'D'
+            if (
+              s.includes('acct_fake_system') ||
+              s.includes('system@example.invalid') ||
+              s.includes('user_fake_system') ||
+              /(?:^|\/)\.codex\/?$/.test(s)
+            ) {
+              return 'System'
+            }
+            return null
+          }
+
+          function limitedAccountsFromFlag() {
+            if (!flagPath || !existsSync(flagPath)) return new Set()
+            let raw = ''
+            try {
+              raw = readFileSync(flagPath, 'utf8').trim().toUpperCase()
+            } catch {
+              raw = ''
+            }
+            if (!raw) return new Set()
+            const parts = raw
+              .split(/[,\s]+/)
+              .map((p) => p.trim())
+              .filter((p) => p === 'A' || p === 'B' || p === 'C' || p === 'D' || p === 'SYSTEM')
+            return new Set(parts.map((p) => (p === 'SYSTEM' ? 'System' : p)))
+          }
+
+          function identifyAccount(req) {
+            const codexHome = req.headers['x-check-codex-home']
+            const fromCodexHome = classifyTag(Array.isArray(codexHome) ? codexHome[0] : codexHome)
+            if (fromCodexHome) return fromCodexHome
+
+            const chatgptAcct = req.headers['chatgpt-account-id']
+            const fromHeader = classifyTag(Array.isArray(chatgptAcct) ? chatgptAcct[0] : chatgptAcct)
+            if (fromHeader) return fromHeader
+
+            const auth = req.headers.authorization
+            const authStr = Array.isArray(auth) ? auth[0] : auth
+            const bearer = authStr ? authStr.replace(/^Bearer\s+/i, '').trim() : ''
+            const fromBearer = classifyTag(bearer)
+            if (fromBearer) return fromBearer
+
+            const jwt = decodeJwtPayload(bearer)
+            if (jwt) {
+              const authClaim = jwt['https://api.openai.com/auth'] ?? {}
+              for (const candidate of [authClaim.chatgpt_account_id, jwt.email, jwt.sub]) {
+                const tag = classifyTag(candidate)
+                if (tag) return tag
+              }
+            }
+            return 'unknown'
+          }
+
+          function compactText(text) {
+            return String(text || '').replace(/\s+/g, ' ').trim().slice(-1200)
+          }
+
+          function extractCodexAllUsers(parsed) {
+            if (!parsed) return []
+            const inp = parsed.input
+            if (typeof inp === 'string') {
+              const c = compactText(inp)
+              return c ? [c] : []
+            }
+            if (!Array.isArray(inp)) return []
+            const texts = []
+            for (const item of inp) {
+              if (!item || item.role !== 'user') continue
+              if (typeof item.content === 'string') {
+                const t = item.content.trim()
+                if (t) texts.push(t)
+              } else if (Array.isArray(item.content)) {
+                const parts = item.content
+                  .filter((c) => c && typeof c.text === 'string')
+                  .map((c) => c.text.trim())
+                  .filter(Boolean)
+                if (parts.length > 0) texts.push(parts.join(' '))
+              }
+            }
+            const nonWrapper = texts.filter(
+              (t) =>
+                !t.startsWith('<environment_context>') &&
+                !t.startsWith('<permissions instructions>') &&
+                !t.startsWith('<INSTRUCTIONS>') &&
+                !t.startsWith('# AGENTS.md')
+            )
+            return (nonWrapper.length > 0 ? nonWrapper : texts).map(compactText)
+          }
+
+          function writeCodexSse(res, text) {
+            const rid = `resp_mock_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`
+            const mid = `msg_${rid}`
+            const events = [
+              ['response.created', { type: 'response.created', response: { id: rid, status: 'in_progress' } }],
+              [
+                'response.output_item.added',
+                {
+                  type: 'response.output_item.added',
+                  output_index: 0,
+                  item: { id: mid, type: 'message', role: 'assistant', status: 'in_progress', content: [] }
+                }
+              ],
+              [
+                'response.content_part.added',
+                {
+                  type: 'response.content_part.added',
+                  item_id: mid,
+                  output_index: 0,
+                  content_index: 0,
+                  part: { type: 'output_text', text: '' }
+                }
+              ],
+              [
+                'response.output_text.delta',
+                {
+                  type: 'response.output_text.delta',
+                  item_id: mid,
+                  output_index: 0,
+                  content_index: 0,
+                  delta: text
+                }
+              ],
+              [
+                'response.output_text.done',
+                {
+                  type: 'response.output_text.done',
+                  item_id: mid,
+                  output_index: 0,
+                  content_index: 0,
+                  text
+                }
+              ],
+              [
+                'response.content_part.done',
+                {
+                  type: 'response.content_part.done',
+                  item_id: mid,
+                  output_index: 0,
+                  content_index: 0,
+                  part: { type: 'output_text', text }
+                }
+              ],
+              [
+                'response.output_item.done',
+                {
+                  type: 'response.output_item.done',
+                  output_index: 0,
+                  item: {
+                    id: mid,
+                    type: 'message',
+                    role: 'assistant',
+                    status: 'completed',
+                    content: [{ type: 'output_text', text }]
+                  }
+                }
+              ],
+              [
+                'response.completed',
+                {
+                  type: 'response.completed',
+                  response: {
+                    id: rid,
+                    status: 'completed',
+                    output: [
+                      {
+                        id: mid,
+                        type: 'message',
+                        role: 'assistant',
+                        status: 'completed',
+                        content: [{ type: 'output_text', text }]
+                      }
+                    ],
+                    usage: {
+                      input_tokens: 12,
+                      input_tokens_details: { cached_tokens: 0 },
+                      output_tokens: 8,
+                      output_tokens_details: { reasoning_tokens: 0 },
+                      total_tokens: 20
+                    }
+                  }
+                }
+              ]
+            ]
+            const body = events.map(([ev, data]) => `event: ${ev}\ndata: ${JSON.stringify(data)}\n\n`).join('')
+            res.writeHead(200, {
+              'content-type': 'text/event-stream; charset=utf-8',
+              'cache-control': 'no-cache',
+              'content-length': String(Buffer.byteLength(body))
+            })
+            res.end(body)
+          }
+
+          const server = http.createServer((req, res) => {
+            const chunks = []
+            req.on('data', (c) => chunks.push(c))
+            req.on('end', () => {
+              const rawBody = Buffer.concat(chunks).toString('utf8')
+              const urlPath = (req.url || '/').split('?')[0]
+              let parsed = null
+              if (rawBody) {
+                try {
+                  parsed = JSON.parse(rawBody)
+                } catch {
+                  parsed = null
+                }
+              }
+              const account = identifyAccount(req)
+              const limitedSet = limitedAccountsFromFlag()
+              const shouldLimit = limitedSet.has(account)
+              const usageResetAt = shouldLimit ? BASE_RESET_AT : BASE_RESET_AT + 18000
+
+              if (req.method === 'POST' && urlPath.endsWith('/responses')) {
+                const allUserTexts = extractCodexAllUsers(parsed)
+                const lastUser = allUserTexts.length > 0 ? allUserTexts[allUserTexts.length - 1] : ''
+                const userTurnCount = allUserTexts.length
+                const earlierTurns = Math.max(0, userTurnCount - 1)
+                const codexHomeHeader = req.headers['x-check-codex-home']
+                const codexHome = codexHomeHeader ? Buffer.from(String(codexHomeHeader), 'latin1').toString('utf8') : null
+                const markerMatch = /\[CHECK_MARKER=([^\]]+)\]/.exec(lastUser)
+                const markerEcho = markerMatch ? ` MARKER_ECHO:${markerMatch[1]}` : ''
+
+                if (shouldLimit) {
+                  logEntry({
+                    provider: 'codex',
+                    method: req.method,
+                    url: urlPath,
+                    account,
+                    codexHome,
+                    status: 429,
+                    limited: true,
+                    lastUser,
+                    userTurnCount,
+                    earlierTurns,
+                    allUserTexts
+                  })
+                  res.writeHead(429, {
+                    'content-type': 'application/json',
+                    'x-codex-primary-used-percent': '100',
+                    'x-codex-primary-window-minutes': '300',
+                    'x-codex-primary-reset-at': String(BASE_RESET_AT),
+                    'x-codex-secondary-used-percent': '5',
+                    'x-codex-secondary-window-minutes': '10080'
+                  })
+                  res.end(
+                    JSON.stringify({
+                      error: {
+                        type: 'usage_limit_reached',
+                        message: 'The usage limit has been reached',
+                        plan_type: 'plus',
+                        resets_at: BASE_RESET_AT,
+                        resets_in_seconds: Math.max(1, BASE_RESET_AT - Math.floor(Date.now() / 1000))
+                      }
+                    })
+                  )
+                  return
+                }
+
+                const replyText = `Mock Codex reply from account ${account}.${markerEcho}`
+                logEntry({
+                  provider: 'codex',
+                  method: req.method,
+                  url: urlPath,
+                  account,
+                  codexHome,
+                  threadId: req.headers['session_id'] || req.headers['session-id'] || req.headers['thread-id'] || null,
+                  status: 200,
+                  limited: false,
+                  lastUser,
+                  userTurnCount,
+                  earlierTurns,
+                  allUserTexts
+                })
+                writeCodexSse(res, replyText)
+                return
+              }
+
+              if (req.method === 'GET' && (urlPath.includes('/wham/usage') || urlPath.endsWith('/usage'))) {
+                logEntry({ provider: 'codex', method: req.method, url: urlPath, account, status: 200, limited: shouldLimit })
+                res.writeHead(200, { 'content-type': 'application/json' })
+                res.end(
+                  JSON.stringify({
+                    plan_type: 'plus',
+                    rate_limit: {
+                      primary_window: {
+                        used_percent: shouldLimit ? 100 : 5,
+                        limit_window_seconds: 18000,
+                        reset_at: usageResetAt,
+                        reset_after_seconds: Math.max(1, usageResetAt - Math.floor(Date.now() / 1000))
+                      },
+                      secondary_window: {
+                        used_percent: 5,
+                        limit_window_seconds: 604800,
+                        reset_at: usageResetAt + 86400,
+                        reset_after_seconds: 86400
+                      }
+                    }
+                  })
+                )
+                return
+              }
+
+              if (req.method === 'GET' && /\/accounts\/check\b/.test(urlPath)) {
+                const acctId =
+                  req.headers['chatgpt-account-id'] ||
+                  (account === 'D'
+                    ? 'acct_fake_d'
+                    : account === 'C'
+                      ? 'acct_fake_c'
+                      : account === 'B'
+                        ? 'acct_fake_b'
+                        : account === 'System'
+                          ? 'acct_fake_system'
+                          : 'acct_fake_a')
+                const origin = `http://127.0.0.1:${port}`
+                const entry = {
+                  account_id: acctId,
+                  id: acctId,
+                  name: null,
+                  structure: 'personal',
+                  plan_type: 'plus',
+                  is_deactivated: false,
+                  can_access_with_session: true,
+                  is_fedramp_compliant_workspace: false,
+                  workspace_backend_origin: origin
+                }
+                logEntry({ provider: 'codex', method: req.method, url: urlPath, account, status: 200, limited: false })
+                res.writeHead(200, { 'content-type': 'application/json' })
+                res.end(
+                  JSON.stringify({
+                    accounts: { [acctId]: { ...entry, account: entry, features: [], entitlement: {} } },
+                    workspace_backend_origin: origin,
+                    account_ordering: [acctId]
+                  })
+                )
+                return
+              }
+
+              logEntry({ provider: 'other', method: req.method, url: urlPath, account, status: 404, limited: false })
+              res.writeHead(404, { 'content-type': 'application/json' })
+              res.end(JSON.stringify({ error: 'not_found', path: urlPath }))
+            })
+          })
+
+          server.listen(port, '127.0.0.1', () => {
+            logEntry({ event: 'listening', port, flagPath })
+          })
+          END_FIXTURE
+      - name: Prepare terminal fixture
+        shell: bash
+        run: |
+          cat >> sink-proxy.mjs <<'END_FIXTURE'
+          #!/usr/bin/env node
+          import http from 'node:http'
+          import { appendFileSync } from 'node:fs'
+
+          const [portArg, logPath] = process.argv.slice(2)
+          if (!portArg || !logPath) {
+            console.error('Usage: node sink-proxy.mjs <port> <logPath>')
+            process.exit(2)
+          }
+          const port = Number(portArg)
+
+          function log(line) {
+            appendFileSync(logPath, `${new Date().toISOString()} ${line}\n`)
+          }
+
+          const server = http.createServer((req, res) => {
+            log(`HTTP ${req.method} ${(req.url || '').split('?')[0]}`)
+            res.writeHead(503, { 'content-type': 'text/plain', connection: 'close' })
+            res.end('Local sink proxy blocked external request\n')
+          })
+
+          server.on('connect', (req, socket) => {
+            const target = String(req.url || '')
+            log(`CONNECT ${target}`)
+            socket.end('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n')
+          })
+
+          server.listen(port, '127.0.0.1', () => {
+            log(`LISTENING 127.0.0.1:${port}`)
+          })
+          END_FIXTURE
+      - name: Prepare terminal fixture
+        shell: bash
+        run: |
+          cat >> agy-stub.cs <<'END_FIXTURE'
+          using System;
+          using System.IO;
+          using System.Reflection;
+          using System.Text;
+          using System.Text.RegularExpressions;
+
+          class Program {
+            static string EscapeJson(string s) {
+              if (s == null) return "";
+              return s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\r", "\\r").Replace("\n", "\\n");
+            }
+            static int Main(string[] args) {
+              foreach (var a in args) {
+                if (a == "--version" || a == "-v") {
+                  Console.WriteLine("1.5.30");
+                  return 0;
+                }
+              }
+              bool usage = false;
+              foreach (var a in args) {
+                if (Regex.IsMatch(a, "usage|quota", RegexOptions.IgnoreCase)) usage = true;
+              }
+              string who = "unknown";
+              try {
+                string home = Environment.GetEnvironmentVariable("USERPROFILE");
+                if (string.IsNullOrEmpty(home)) home = Environment.GetEnvironmentVariable("HOME");
+                if (!string.IsNullOrEmpty(home)) {
+                  string dir = Path.Combine(home, ".gemini", "antigravity-cli");
+                  string[] names = new[] { "antigravity-oauth-token", "antigravity-oauth-token-unified" };
+                  foreach (var n in names) {
+                    string fp = Path.Combine(dir, n);
+                    if (!File.Exists(fp)) continue;
+                    string raw = File.ReadAllText(fp, Encoding.UTF8);
+                    var m = Regex.Match(raw, "\"id_token\"\\s*:\\s*\"([^\"]+)\"");
+                    if (m.Success) {
+                      string[] parts = m.Groups[1].Value.Split('.');
+                      if (parts.Length >= 2) {
+                        string p = parts[1].Replace('-', '+').Replace('_', '/');
+                        while (p.Length % 4 != 0) p += "=";
+                        string json = Encoding.UTF8.GetString(Convert.FromBase64String(p));
+                        var sm = Regex.Match(json, "\"sub\"\\s*:\\s*\"([^\"]+)\"");
+                        if (sm.Success) {
+                          string sub = sm.Groups[1].Value;
+                          if (sub == "a" || sub == "b" || sub == "c") { who = sub; break; }
+                        }
+                      }
+                    }
+                  }
+                }
+              } catch {}
+              try {
+                string exeDir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
+                string logPath = Path.Combine(exeDir, "agy-calls.jsonl");
+                var sb = new StringBuilder();
+                sb.Append("{\"at\":\"").Append(DateTime.UtcNow.ToString("o")).Append("\",\"usage\":");
+                sb.Append(usage ? "true" : "false");
+                sb.Append(",\"who\":\"").Append(EscapeJson(who)).Append("\",\"args\":[");
+                for (int i = 0; i < args.Length; i++) {
+                  if (i > 0) sb.Append(",");
+                  sb.Append("\"").Append(EscapeJson(args[i])).Append("\"");
+                }
+                sb.Append("]}\n");
+                File.AppendAllText(logPath, sb.ToString(), Encoding.UTF8);
+              } catch {}
+              return 1;
+            }
+          }
+          END_FIXTURE
+      - name: Prepare terminal fixture
+        shell: bash
+        run: |
+          cat >> kill-pair.ps1 <<'END_FIXTURE'
+          param(
+            [Parameter(Mandatory=$true)][string]$TargetsJson,
+            [long]$Deadline = 0
+          )
+          $ErrorActionPreference = 'Stop'
+          $targets = ConvertFrom-Json -InputObject $TargetsJson
+          if ($targets -isnot [System.Array]) { $targets = @($targets) }
+          $handles = @()
+          foreach ($item in $targets) {
+            try {
+              $proc = [System.Diagnostics.Process]::GetProcessById([int]$item.pid)
+              $null = $proc.Handle
+              if ($item.started) {
+                $diff = [Math]::Abs(($proc.StartTime.ToUniversalTime() - [DateTimeOffset]::Parse([string]$item.started).UtcDateTime).Ticks)
+                if ($diff -gt 10000000) { throw "StartTime mismatch for pid $($item.pid)" }
+              }
+              $handles += [PSCustomObject]@{ Proc = $proc; Pid = [int]$item.pid; Name = [string]$item.name }
+            } catch {
+              Write-Output "skip=$($item.pid):$($_.Exception.Message)"
+            }
+          }
+          if ($Deadline -gt 0) {
+            $wait = $Deadline - [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+            if ($wait -gt 0 -and $wait -le 60000) { Start-Sleep -Milliseconds $wait }
+          }
+          $t0 = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+          foreach ($h in $handles) {
+            try { $h.Proc.Kill() } catch {}
+          }
+          $t1 = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+          foreach ($h in $handles) {
+            $null = $h.Proc.WaitForExit(8000)
+          }
+          $killed = ($handles | ForEach-Object { "$($_.Pid):$($_.Name)" }) -join ','
+          Write-Output "killed=$killed t=$t0 delta=$($t1 - $t0)ms late=$($t0 - $Deadline)ms"
+          END_FIXTURE
+      - name: Prepare terminal fixture
+        shell: bash
+        run: |
+          cat >> drive.mjs <<'END_FIXTURE'
+          #!/usr/bin/env node
+          import crypto from 'node:crypto'
+          import { execFileSync, spawn, spawnSync } from 'node:child_process'
+          import fs from 'node:fs'
+          import { createRequire } from 'node:module'
+          import path from 'node:path'
+          import { DatabaseSync } from 'node:sqlite'
+
+          const require = createRequire(import.meta.url)
+
+          let casesFilter = null
+          for (let i = 2; i < process.argv.length; i += 1) {
+            if (process.argv[i] === '--cases') {
+              casesFilter = String(process.argv[++i] || '')
+                .split(/[,\s]+/)
+                .map((s) => s.trim())
+                .filter(Boolean)
+            }
+          }
+
+          const WORKTREE = process.env.WORKTREE || process.cwd()
+          const ORCA_BIN = process.env.ORCA_BIN
+          const PREV_ORCA_BIN = process.env.PREV_ORCA_BIN || ''
+          const TERM_HOST_BIN = process.env.TERM_HOST_BIN || ''
+          const PREV_TERM_HOST_BIN = process.env.PREV_TERM_HOST_BIN || ''
+          const CODEX_BIN_DIR = process.env.CODEX_BIN_DIR || ''
+          const AGY_STUB_EXE = process.env.AGY_STUB_EXE || ''
+          const HARNESS_DIR = process.env.HARNESS_DIR || WORKTREE
+          const QA_ROOT = process.env.QA_ROOT
+          const OUT_DIR = process.env.OUT_DIR
+          const CDP_PORT = Number(process.env.CDP_PORT || 9400)
+          const MOCK_PORT = Number(process.env.MOCK_PORT || 9401)
+          const SINK_PORT = Number(process.env.SINK_PORT || 9402)
+          const PW_CORE_PATH = process.env.PW_CORE_PATH || path.join(WORKTREE, 'node_modules', 'playwright-core')
+
+          if (!ORCA_BIN || !QA_ROOT || !OUT_DIR) {
+            console.error('Missing required env vars (ORCA_BIN, QA_ROOT, OUT_DIR)')
+            process.exit(2)
+          }
+
+          const { chromium } = require(PW_CORE_PATH)
+
+          fs.mkdirSync(QA_ROOT, { recursive: true })
+          fs.mkdirSync(OUT_DIR, { recursive: true })
+
+          const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+          const ts = () => new Date().toISOString().slice(11, 23)
+          const log = (msg) => {
+            const line = `[${ts()}] ${msg}`
+            fs.appendFileSync(path.join(OUT_DIR, 'driver.log'), line + '\n')
+          }
+
+          function sha256File(filePath) {
+            if (!filePath || !fs.existsSync(filePath)) return null
+            return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex')
+          }
+
+          const EXPECTED_HOST_SHA = sha256File(TERM_HOST_BIN)
+          const EXPECTED_PREV_HOST_SHA = sha256File(PREV_TERM_HOST_BIN)
+
+          function relTo(base, p) {
+            if (!p) return null
+            return String(p).replaceAll(base, '<RUN>')
+          }
+
+          function mirrorDirPreserveJunctions(src, dst) {
+            fs.mkdirSync(dst, { recursive: true })
+            const res = spawnSync(
+              'robocopy.exe',
+              [src, dst, '/MIR', '/SJ', '/SL', '/R:2', '/W:1', '/NFL', '/NDL', '/NJH', '/NJS', '/NP'],
+              { encoding: 'utf8', timeout: 90_000 }
+            )
+            if (res.status === null || res.status >= 8) {
+              throw new Error(`robocopy ${src} -> ${dst} failed (rc=${res.status}): ${res.stdout || ''} ${res.stderr || ''}`)
+            }
+            log(`robocopy ${path.basename(src)} -> ${path.basename(dst)} rc=${res.status}`)
+          }
+
+          function setSharingOffline(targetUserData, enabled) {
+            const dbPath = path.join(targetUserData, 'profiles', 'local-default', 'profile-state.db')
+            if (fs.existsSync(dbPath)) {
+              const db = new DatabaseSync(dbPath)
+              try {
+                const row = db.prepare("SELECT payload FROM profile_state_documents WHERE domain='settings'").get()
+                if (row) {
+                  const s = JSON.parse(row.payload)
+                  s.codexShareHistoryAcrossAccounts = Boolean(enabled)
+                  const payload = JSON.stringify(s)
+                  const digest = crypto.createHash('sha256').update(payload).digest('hex')
+                  db.prepare(
+                    "UPDATE profile_state_documents SET payload=?, content_hash=?, revision=revision+1 WHERE domain='settings'"
+                  ).run(payload, digest)
+                }
+              } finally {
+                db.close()
+              }
+            }
+            for (const fname of ['settings.json', 'orca-data.json']) {
+              const f = path.join(targetUserData, fname)
+              if (!fs.existsSync(f)) continue
+              const data = JSON.parse(fs.readFileSync(f, 'utf8'))
+              const s = fname === 'orca-data.json' ? data.settings : data
+              if (s) s.codexShareHistoryAcrossAccounts = Boolean(enabled)
+              fs.writeFileSync(f, JSON.stringify(data, null, 2))
+            }
+          }
+
+          function removeAccountOffline(targetUserData, accountId) {
+            const dbPath = path.join(targetUserData, 'profiles', 'local-default', 'profile-state.db')
+            const db = new DatabaseSync(dbPath)
+            try {
+              const row = db.prepare("SELECT payload FROM profile_state_documents WHERE domain='settings'").get()
+              if (!row) throw new Error('Missing settings row in profile-state.db')
+              const s = JSON.parse(row.payload)
+              const before = (s.codexManagedAccounts || []).length
+              s.codexManagedAccounts = (s.codexManagedAccounts || []).filter((a) => a.id !== accountId)
+              if (s.codexManagedAccounts.length === before) throw new Error(`Account ${accountId} not found in profile-state.db`)
+              s.activeCodexManagedAccountId = 'fake-acct-a'
+              if (s.activeCodexManagedAccountIdsByRuntime) s.activeCodexManagedAccountIdsByRuntime.host = 'fake-acct-a'
+              if (Array.isArray(s.providerAccountOrder?.codex)) {
+                s.providerAccountOrder.codex = s.providerAccountOrder.codex.filter((x) => x !== accountId)
+              }
+              const payload = JSON.stringify(s)
+              const digest = crypto.createHash('sha256').update(payload).digest('hex')
+              db.prepare(
+                "UPDATE profile_state_documents SET payload=?, content_hash=?, revision=revision+1 WHERE domain='settings'"
+              ).run(payload, digest)
+            } finally {
+              db.close()
+            }
+            for (const fname of ['orca-data.json', 'settings.json']) {
+              const f = path.join(targetUserData, fname)
+              if (!fs.existsSync(f)) continue
+              const data = JSON.parse(fs.readFileSync(f, 'utf8'))
+              const s = fname === 'orca-data.json' ? data.settings : data
+              if (s && Array.isArray(s.codexManagedAccounts)) {
+                s.codexManagedAccounts = s.codexManagedAccounts.filter((a) => a.id !== accountId)
+                if (s.activeCodexManagedAccountId === accountId) s.activeCodexManagedAccountId = 'fake-acct-a'
+                if (s.activeCodexManagedAccountIdsByRuntime?.host === accountId) {
+                  s.activeCodexManagedAccountIdsByRuntime.host = 'fake-acct-a'
+                }
+                if (Array.isArray(s.providerAccountOrder?.codex)) {
+                  s.providerAccountOrder.codex = s.providerAccountOrder.codex.filter((id) => id !== accountId)
+                }
+              }
+              fs.writeFileSync(f, JSON.stringify(data, null, 2))
+            }
+            const acctDir = path.join(targetUserData, 'codex-accounts', accountId)
+            if (fs.existsSync(acctDir)) {
+              for (const sub of ['sessions', 'archived_sessions']) {
+                const linkPath = path.join(acctDir, 'home', sub)
+                if (fs.existsSync(linkPath)) {
+                  try {
+                    if (fs.lstatSync(linkPath).isSymbolicLink()) fs.rmdirSync(linkPath)
+                  } catch {}
+                }
+              }
+              fs.rmSync(acctDir, { recursive: true, force: true })
+            }
+            log(`Removed ${accountId} offline`)
+          }
+
+          class CaseEnv {
+            constructor(name, existingDir = null) {
+              this.name = name
+              this.runDir = existingDir
+                ? path.resolve(existingDir)
+                : path.join(QA_ROOT, 'runs', `${name}-${Date.now().toString(36)}`)
+              fs.mkdirSync(this.runDir, { recursive: true })
+              this.runDir = fs.realpathSync(this.runDir)
+              this.homeDir = path.join(this.runDir, 'home')
+              this.userData = path.join(this.runDir, 'userData')
+              this.repoDir = path.join(this.homeDir, 'sample-repo')
+              this.binDir = path.join(this.runDir, 'bin')
+              this.tmpDir = path.join(this.runDir, 'tmp')
+              this.emptyGitConfig = path.join(this.runDir, 'empty.gitconfig')
+              this.serverLogPath = path.join(this.runDir, 'server.jsonl')
+              this.sinkLogPath = path.join(this.runDir, 'sink.log')
+              this.flagPath = path.join(this.runDir, 'limit.flag')
+              this.mockProc = null
+              this.sinkProc = null
+              this.child = null
+              this.browser = null
+              this.page = null
+              this.cdp = null
+              this.bootCount = 0
+              this.launchedAt = 0
+              this.lastBin = ORCA_BIN
+            }
+
+            async prepare(extraArgs = []) {
+              fs.mkdirSync(this.binDir, { recursive: true })
+              const res = spawnSync(
+                process.execPath,
+                [path.join(HARNESS_DIR, 'prepare-run.mjs'), this.runDir, String(MOCK_PORT), ...extraArgs],
+                { encoding: 'utf8', timeout: 40_000 }
+              )
+              if (res.status !== 0) {
+                throw new Error(`prepare-run failed: ${res.stderr || res.stdout}`)
+              }
+              await this.attachServersOnly()
+            }
+
+            async attachServersOnly() {
+              fs.mkdirSync(this.binDir, { recursive: true })
+              if (!fs.existsSync(this.emptyGitConfig)) fs.writeFileSync(this.emptyGitConfig, '')
+              this.mockProc = spawn(
+                process.execPath,
+                [path.join(HARNESS_DIR, 'limit-server.mjs'), String(MOCK_PORT), this.flagPath, this.serverLogPath],
+                { stdio: ['ignore', 'ignore', 'pipe'] }
+              )
+              this.sinkProc = spawn(
+                process.execPath,
+                [path.join(HARNESS_DIR, 'sink-proxy.mjs'), String(SINK_PORT), this.sinkLogPath],
+                { stdio: ['ignore', 'ignore', 'pipe'] }
+              )
+              await sleep(600)
+            }
+
+            saveLogs(tag) {
+              try {
+                if (fs.existsSync(this.serverLogPath)) {
+                  fs.copyFileSync(this.serverLogPath, path.join(OUT_DIR, `${tag}-server.jsonl`))
+                }
+                if (fs.existsSync(this.sinkLogPath)) {
+                  fs.copyFileSync(this.sinkLogPath, path.join(OUT_DIR, `${tag}-sink.log`))
+                }
+              } catch {}
+            }
+
+            async stopServers() {
+              try { this.mockProc?.kill() } catch {}
+              try { this.sinkProc?.kill() } catch {}
+              this.mockProc = null
+              this.sinkProc = null
+              await sleep(400)
+            }
+
+            readServerLog() {
+              if (!fs.existsSync(this.serverLogPath)) return []
+              return fs
+                .readFileSync(this.serverLogPath, 'utf8')
+                .split(/\r?\n/)
+                .filter(Boolean)
+                .map((l) => {
+                  try { return JSON.parse(l) } catch { return { raw: l } }
+                })
+            }
+
+            codexInferences(fromIdx = 0) {
+              return this.readServerLog()
+                .slice(fromIdx)
+                .filter(
+                  (e) =>
+                    e &&
+                    !e.event &&
+                    !String(e.lastUser || '').startsWith('Generate a concise') &&
+                    e.provider === 'codex' &&
+                    e.method === 'POST' &&
+                    String(e.url || '').endsWith('/responses')
+                )
+            }
+
+            checkSinkClean() {
+              if (!fs.existsSync(this.sinkLogPath)) return { lines: 0, unexpected: [] }
+              const lines = fs.readFileSync(this.sinkLogPath, 'utf8').split(/\r?\n/).filter(Boolean)
+              const unexpected = lines.filter((l) => !/LISTENING|CONNECT |HTTP /.test(l))
+              return { lines: lines.length, unexpected }
+            }
+
+            listRunProcesses() {
+              const appPid = this.child?.pid || 0
+              const n1 = this.userData.replaceAll("'", "''")
+              const n2 = (this.runDir + path.sep).replaceAll("'", "''")
+              const pkgDir = path.dirname(ORCA_BIN).replaceAll("'", "''")
+              const prevDir = PREV_ORCA_BIN ? path.dirname(PREV_ORCA_BIN).replaceAll("'", "''") : ''
+              const ps = `
+          $n1 = '${n1}'
+          $n2 = '${n2}'
+          $pkgDir = '${pkgDir}'
+          $prevDir = '${prevDir}'
+          $appPid = ${appPid}
+          $selfPid = ${process.pid}
+          $mockPid = ${this.mockProc?.pid || 0}
+          $sinkPid = ${this.sinkProc?.pid || 0}
+          $all = Get-CimInstance Win32_Process | Select-Object ProcessId, ParentProcessId, Name, ExecutablePath, CommandLine, CreationDate
+          $byPid = @{}
+          foreach ($p in $all) { $byPid[[int]$p.ProcessId] = $p }
+          $roots = New-Object 'System.Collections.Generic.HashSet[int]'
+          if ($appPid -gt 0 -and $byPid.ContainsKey($appPid)) { [void]$roots.Add($appPid) }
+          foreach ($p in $all) {
+            $id = [int]$p.ProcessId
+            if ($id -eq $PID -or $id -eq $selfPid -or $id -eq $mockPid -or $id -eq $sinkPid) { continue }
+            $cmd = [string]$p.CommandLine
+            $exe = [string]$p.ExecutablePath
+            if ($cmd.IndexOf($n1, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+                $cmd.IndexOf($n2, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+                $exe.IndexOf($n2, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+                ($p.Name -match '^orca-terminal-host(\\.exe)?$' -and (
+                  $exe.IndexOf($pkgDir, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+                  ($prevDir -and $exe.IndexOf($prevDir, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or
+                  $exe.IndexOf($n2, [System.StringComparison]::OrdinalIgnoreCase) -ge 0
+                ))) {
+              [void]$roots.Add($id)
+            }
+          }
+          $out = @()
+          foreach ($p in $all) {
+            $id = [int]$p.ProcessId
+            if ($id -eq $PID -or $id -eq $selfPid -or $id -eq $mockPid -or $id -eq $sinkPid) { continue }
+            $cur = $p
+            $mine = $false
+            for ($h = 0; $h -lt 16 -and $null -ne $cur; $h++) {
+              if ($roots.Contains([int]$cur.ProcessId)) { $mine = $true; break }
+              $pp = [int]$cur.ParentProcessId
+              if ($byPid.ContainsKey($pp) -and $byPid[$pp].CreationDate -le $cur.CreationDate) { $cur = $byPid[$pp] } else { $cur = $null }
+            }
+            if ($mine) {
+              $out += [PSCustomObject]@{
+                pid = $id
+                ppid = [int]$p.ParentProcessId
+                name = [string]$p.Name
+                exe = [string]$p.ExecutablePath
+                started = if ($p.CreationDate) { $p.CreationDate.ToUniversalTime().ToString('o') } else { '' }
+                cmd = if ($p.CommandLine) { [string]$p.CommandLine } else { '' }
+              }
+            }
+          }
+          $out | ConvertTo-Json -Compress -Depth 3
+          `
+              const res = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], {
+                encoding: 'utf8',
+                timeout: 20_000,
+                maxBuffer: 16 * 1024 * 1024
+              })
+              const raw = (res.stdout || '').trim()
+              if (!raw) return []
+              try {
+                const parsed = JSON.parse(raw)
+                return Array.isArray(parsed) ? parsed : [parsed]
+              } catch {
+                return []
+              }
+            }
+
+            listCodexProcs() {
+              return this.listRunProcesses()
+                .filter((p) => /^codex(\.exe)?$/i.test(p.name))
+                .map((p) => {
+                  const rm = /\bresume\s+['"]?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})['"]?/i.exec(p.cmd)
+                  return {
+                    pid: p.pid,
+                    ppid: p.ppid,
+                    name: p.name,
+                    started: p.started,
+                    resumeId: rm ? rm[1].toLowerCase() : null,
+                    cmd: p.cmd.slice(0, 320)
+                  }
+                })
+            }
+
+            listHostProcs() {
+              return this.listRunProcesses()
+                .filter((p) => /^orca-terminal-host(\.exe)?$/i.test(p.name))
+                .map((p) => ({ pid: p.pid, ppid: p.ppid, exe: p.exe, sha256: sha256File(p.exe), started: p.started }))
+            }
+
+            killProcsByList(procs, deadline = 0) {
+              if (!procs || procs.length === 0) return ''
+              const payload = JSON.stringify(procs.map((p) => ({ pid: p.pid, started: p.started, name: p.name })))
+              const res = spawnSync(
+                'powershell.exe',
+                [
+                  '-NoProfile',
+                  '-NonInteractive',
+                  '-ExecutionPolicy',
+                  'Bypass',
+                  '-File',
+                  path.join(HARNESS_DIR, 'kill-pair.ps1'),
+                  '-TargetsJson',
+                  payload,
+                  '-Deadline',
+                  String(deadline)
+                ],
+                { encoding: 'utf8', timeout: 35_000 }
+              )
+              const out = `${res.stdout || ''}${res.stderr || ''}`.trim()
+              log(`kill-pair: ${out}`)
+              return out
+            }
+
+            listAllRollouts() {
+              const dirs = []
+              const acctsBase = path.join(this.userData, 'codex-accounts')
+              if (fs.existsSync(acctsBase)) {
+                for (const acct of fs.readdirSync(acctsBase)) {
+                  dirs.push({
+                    scope: `acct:${acct}:sessions`,
+                    homePath: path.join(acctsBase, acct, 'home'),
+                    dir: path.join(acctsBase, acct, 'home', 'sessions')
+                  })
+                  dirs.push({
+                    scope: `acct:${acct}:archived`,
+                    homePath: path.join(acctsBase, acct, 'home'),
+          END_FIXTURE
+      - name: Prepare terminal fixture
+        shell: bash
+        run: |
+          cat >> drive.mjs <<'END_FIXTURE'
+                    dir: path.join(acctsBase, acct, 'home', 'archived_sessions')
+                  })
+                }
+              }
+              dirs.push({
+                scope: 'home:sessions',
+                homePath: path.join(this.homeDir, '.codex'),
+                dir: path.join(this.homeDir, '.codex', 'sessions')
+              })
+              dirs.push({
+                scope: 'home:archived',
+                homePath: path.join(this.homeDir, '.codex'),
+                dir: path.join(this.homeDir, '.codex', 'archived_sessions')
+              })
+
+              const out = []
+              const seenReal = new Set()
+              const walk = (dir, scope, homePath) => {
+                if (!fs.existsSync(dir)) return
+                let entries
+                try { entries = fs.readdirSync(dir, { withFileTypes: true }) } catch { return }
+                for (const ent of entries) {
+                  const full = path.join(dir, ent.name)
+                  if (ent.isDirectory()) walk(full, scope, homePath)
+                  else if (ent.isFile() && ent.name.startsWith('rollout-') && /\.jsonl(\.zst)?$/.test(ent.name)) {
+                    let real = full
+                    try { real = fs.realpathSync(full) } catch {}
+                    const m = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl(?:\.zst)?$/i.exec(ent.name)
+                    const st = fs.statSync(full)
+                    out.push({
+                      scope,
+                      homePath,
+                      file: full,
+                      realFile: real,
+                      unique: !seenReal.has(real),
+                      threadId: m ? m[1].toLowerCase() : null,
+                      mtimeMs: st.mtimeMs,
+                      size: st.size
+                    })
+                    seenReal.add(real)
+                  }
+                }
+              }
+              for (const d of dirs) walk(d.dir, d.scope, d.homePath)
+              return out
+            }
+
+            checkSharedHistoryLinks() {
+              const res = {}
+              for (const acct of ['fake-acct-a', 'fake-acct-b', 'fake-acct-c', 'fake-acct-d']) {
+                const sess = path.join(this.userData, 'codex-accounts', acct, 'home', 'sessions')
+                if (!fs.existsSync(sess)) {
+                  res[acct] = { exists: false }
+                  continue
+                }
+                try {
+                  const st = fs.lstatSync(sess)
+                  const isLink = st.isSymbolicLink()
+                  let target = null
+                  if (isLink) {
+                    try { target = relTo(this.runDir, fs.readlinkSync(sess)) } catch {}
+                  }
+                  res[acct] = { exists: true, isLink, target }
+                } catch (e) {
+                  res[acct] = { error: e.message }
+                }
+              }
+              return res
+            }
+
+            checkSameRolloutFile(convId, acctId = 'fake-acct-b') {
+              const needle = String(convId || '').toLowerCase()
+              const rolls = this.listAllRollouts().filter((r) => r.threadId === needle && r.scope.endsWith(':sessions'))
+              const sysHit = rolls.find((r) => r.scope === 'home:sessions')
+              const acctHit = rolls.find((r) => r.scope === `acct:${acctId}:sessions`)
+              if (!sysHit || !acctHit) {
+                return {
+                  sameFile: false,
+                  sysPath: relTo(this.runDir, sysHit?.file ?? null),
+                  acctPath: relTo(this.runDir, acctHit?.file ?? null),
+                  reason: 'missing one or both paths'
+                }
+              }
+              try {
+                const stSys = fs.statSync(sysHit.file, { bigint: true })
+                const stAcct = fs.statSync(acctHit.file, { bigint: true })
+                return {
+                  sameFile: stSys.dev === stAcct.dev && stSys.ino === stAcct.ino && stSys.ino !== 0n,
+                  sysPath: relTo(this.runDir, sysHit.file),
+                  acctPath: relTo(this.runDir, acctHit.file),
+                  sysDev: String(stSys.dev),
+                  acctDev: String(stAcct.dev),
+                  sysIno: String(stSys.ino),
+                  acctIno: String(stAcct.ino)
+                }
+              } catch (e) {
+                return { sameFile: false, error: e.message }
+              }
+            }
+
+            inspectOrcaRecords() {
+              const rec = {}
+              for (const fname of ['codex-pane-accounts.json', 'terminal-pane-accounts.json']) {
+                const f = path.join(this.userData, fname)
+                if (fs.existsSync(f)) {
+                  try {
+                    const j = JSON.parse(fs.readFileSync(f, 'utf8'))
+                    const panes = j.panes || j
+                    rec[fname] = Object.entries(panes).map(([paneKey, v]) => ({
+                      paneKey,
+                      accountId: v?.accountId ?? null,
+                      homeRoute: v?.homeRoute ?? null,
+                      sessionId: v?.sessionId ?? null
+                    }))
+                  } catch (e) {
+                    rec[fname] = { error: e.message }
+                  }
+                }
+              }
+              const hookDb = path.join(this.userData, 'agent-hooks', 'last-status.db')
+              if (fs.existsSync(hookDb)) {
+                try {
+                  const db = new DatabaseSync(hookDb, { readOnly: true })
+                  try {
+                    const rows = db.prepare('SELECT key, value FROM rows').all()
+                    rec.hookRows = rows.map((r) => {
+                      try {
+                        const v = JSON.parse(r.value)
+                        return {
+                          paneKey: r.key,
+                          sessionId: v?.providerSession?.id ?? null,
+                          transcriptPath: relTo(this.runDir, v?.providerSession?.transcriptPath ?? null),
+                          ended: Boolean(v?.agentPresence?.ended)
+                        }
+                      } catch {
+                        return { paneKey: r.key }
+                      }
+                    })
+                  } finally {
+                    db.close()
+                  }
+                } catch (e) {
+                  rec.hookRowsError = e.message
+                }
+              }
+              const profDb = path.join(this.userData, 'profiles', 'local-default', 'profile-state.db')
+              if (fs.existsSync(profDb)) {
+                rec.sleepingRecords = []
+                try {
+                  const db = new DatabaseSync(profDb, { readOnly: true })
+                  try {
+                    const walk = (v) => {
+                      if (v && typeof v === 'object') {
+                        if (Array.isArray(v)) {
+                          for (const x of v) walk(x)
+                        } else {
+                          if ('providerSession' in v && v.providerSession) {
+                            rec.sleepingRecords.push({
+                              origin: v.origin ?? null,
+                              id: v.providerSession?.id ?? null,
+                              transcriptPath: relTo(this.runDir, v.providerSession?.transcriptPath ?? null)
+                            })
+                          }
+                          for (const x of Object.values(v)) walk(x)
+                        }
+                      }
+                    }
+                    for (const tbl of ['profile_state_documents', 'profile_state_document_parts']) {
+                      try {
+                        for (const row of db.prepare(`SELECT * FROM ${tbl}`).all()) {
+                          for (const val of Object.values(row)) {
+                            if (typeof val === 'string' && val.includes('providerSession')) {
+                              try { walk(JSON.parse(val)) } catch {}
+                            }
+                          }
+                        }
+                      } catch {}
+                    }
+                  } finally {
+                    db.close()
+                  }
+                } catch (e) {
+                  rec.sleepingRecordsError = e.message
+                }
+              }
+              return rec
+            }
+
+            async waitForCdp(port, timeoutMs = 45_000) {
+              const dead = Date.now() + timeoutMs
+              while (Date.now() < dead) {
+                try {
+                  const r = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(2000) })
+                  if (r.ok) return await r.json()
+                } catch {}
+                await sleep(300)
+              }
+              throw new Error(`CDP port ${port} did not become ready`)
+            }
+
+            async launch(label, binOverride = null) {
+              this.bootCount += 1
+              this.launchedAt = Date.now()
+              const bin = binOverride || ORCA_BIN
+              this.lastBin = bin
+              const appLog = path.join(this.runDir, `app-${this.bootCount}-${label}.log`)
+              const drive = path.parse(this.homeDir).root.slice(0, 2)
+              const homePathRest = this.homeDir.slice(2)
+              const env = {
+                ...process.env,
+                HOME: this.homeDir,
+                USERPROFILE: this.homeDir,
+                HOMEDRIVE: drive,
+                HOMEPATH: homePathRest,
+                APPDATA: path.join(this.homeDir, 'AppData', 'Roaming'),
+                LOCALAPPDATA: path.join(this.homeDir, 'AppData', 'Local'),
+                XDG_CONFIG_HOME: path.join(this.homeDir, '.config'),
+                XDG_DATA_HOME: path.join(this.homeDir, '.local', 'share'),
+                XDG_STATE_HOME: path.join(this.homeDir, '.local', 'state'),
+                XDG_CACHE_HOME: path.join(this.homeDir, '.cache'),
+                CLAUDE_CONFIG_DIR: path.join(this.homeDir, '.claude'),
+                CODEX_HOME: path.join(this.homeDir, '.codex'),
+                MOCK_OPENAI_KEY: 'fake-key-for-mock',
+                TEMP: this.tmpDir,
+                TMP: this.tmpDir,
+                TMPDIR: this.tmpDir,
+                ORCA_BACKGROUND_LAUNCH: '1',
+                ORCA_E2E_USER_DATA_DIR: this.userData,
+                ORCA_E2E_HOME_DIR: this.homeDir,
+                AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1',
+                CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+                DISABLE_AUTOUPDATER: '1',
+                DO_NOT_TRACK: '1',
+                HTTP_PROXY: `http://127.0.0.1:${SINK_PORT}`,
+                HTTPS_PROXY: `http://127.0.0.1:${SINK_PORT}`,
+                NO_PROXY: '127.0.0.1,localhost',
+                ALL_PROXY: `http://127.0.0.1:${SINK_PORT}`,
+                GIT_CONFIG_GLOBAL: this.emptyGitConfig,
+                GIT_CONFIG_NOSYSTEM: '1',
+                PATH: [this.binDir, CODEX_BIN_DIR, process.env.PATH || ''].filter(Boolean).join(';')
+              }
+              for (const k of [
+                'ANTHROPIC_API_KEY',
+                'ANTHROPIC_AUTH_TOKEN',
+                'ANTHROPIC_BASE_URL',
+                'OPENAI_API_KEY',
+                'ELECTRON_RUN_AS_NODE',
+                'ORCA_CODEX_HOME'
+              ]) {
+                delete env[k]
+              }
+              const args = [
+                `--user-data-dir=${this.userData}`,
+                `--remote-debugging-port=${CDP_PORT}`,
+                '--remote-debugging-address=127.0.0.1',
+                '--no-sandbox',
+                '--disable-gpu',
+                '--password-store=basic',
+                '--use-mock-keychain',
+                `--proxy-server=http://127.0.0.1:${SINK_PORT}`,
+                '--proxy-bypass-list=localhost;127.0.0.1'
+              ]
+              const fd = fs.openSync(appLog, 'a')
+              this.child = spawn(bin, args, { env, stdio: ['ignore', fd, fd] })
+              fs.closeSync(fd)
+              this.child.on('exit', (code, signal) => log(JSON.stringify({ name: this.name, label, exit: code, signal })))
+              let cdpInfo
+              try {
+                cdpInfo = await this.waitForCdp(CDP_PORT, 45_000)
+              } catch (err) {
+                const diag = fs.existsSync(appLog) ? fs.readFileSync(appLog, 'utf8').slice(-2000) : ''
+                log(JSON.stringify({ name: this.name, label, cdpFail: true, diag }))
+                throw err
+              }
+              this.browser = await chromium.connectOverCDP(`http://127.0.0.1:${CDP_PORT}`, { timeout: 25_000 })
+              let page = null
+              const dead = Date.now() + 40_000
+              while (Date.now() < dead && !page) {
+                for (const ctx of this.browser.contexts()) {
+                  for (const p of ctx.pages()) {
+                    try {
+                      if (await p.evaluate(() => Boolean(window.api?.runtime?.call && window.api?.pty && window.api?.repos))) {
+                        page = p
+                        break
+                      }
+                    } catch {}
+                  }
+                  if (page) break
+                }
+                if (!page) await sleep(300)
+              }
+              if (!page) throw new Error('Renderer page not ready')
+              this.page = page
+              await this.page.setViewportSize({ width: 1280, height: 800 })
+              this.cdp = await this.page.context().newCDPSession(this.page)
+              await sleep(1800)
+              await this.dismissPopups()
+              await this.installToastRecorder()
+              const appVer = await this.page.evaluate(() => window.api?.app?.getVersion?.() ?? null).catch(() => null)
+              const hosts = this.listHostProcs()
+              const expectedSha = bin === PREV_ORCA_BIN ? EXPECTED_PREV_HOST_SHA : EXPECTED_HOST_SHA
+              log(
+                JSON.stringify({
+                  launch: `${this.name}:${label}`,
+                  appPid: this.child.pid,
+                  appVer,
+                  cdpBrowser: cdpInfo?.Browser,
+                  hosts: hosts.map((h) => ({ pid: h.pid, shaMatch: !expectedSha || h.sha256 === expectedSha }))
+                })
+              )
+              return { appPid: this.child.pid, appVer, hosts }
+            }
+
+            async stopGraceful() {
+              if (!this.child) return { graceful: false, exitCode: null }
+              let graceful = false
+              if (this.child.exitCode === null && !this.child.signalCode && this.browser) {
+                try {
+                  const session = await this.browser.newBrowserCDPSession()
+                  await session.send('Browser.close').catch(() => {})
+                } catch {}
+                for (let i = 0; i < 300 && this.child.exitCode === null && !this.child.signalCode; i++) {
+                  await sleep(100)
+                }
+              }
+              graceful = this.child.exitCode === 0
+              if (this.browser) {
+                await this.browser.close().catch(() => {})
+                this.browser = null
+                this.page = null
+                this.cdp = null
+              }
+              await sleep(1000)
+              let left = this.listRunProcesses()
+              const cleaned = left.map((p) => `${p.pid}:${p.name}`)
+              if (left.length > 0) {
+                this.killProcsByList(left, 0)
+                await sleep(800)
+                left = this.listRunProcesses()
+                if (left.length > 0) {
+                  this.killProcsByList(left, 0)
+                  await sleep(800)
+                }
+              }
+              const finalLeft = this.listRunProcesses()
+              log(JSON.stringify({ stop: this.name, graceful, exit: this.child.exitCode, cleaned, remaining: finalLeft.length }))
+              this.child = null
+              return { graceful, exitCode: graceful ? 0 : -1, cleaned, remaining: finalLeft.length }
+            }
+
+            async hardKill(deadline = 0) {
+              const appPid = this.child?.pid || 0
+              if (this.browser) {
+                await this.browser.close().catch(() => {})
+                this.browser = null
+                this.page = null
+                this.cdp = null
+              }
+              const procs = this.listRunProcesses()
+              const primary = procs.filter(
+                (p) =>
+                  p.pid === appPid ||
+                  /^orca-terminal-host(\.exe)?$/i.test(p.name) ||
+                  (/^orca(\.exe)?$/i.test(p.name) && p.cmd.includes('daemon'))
+              )
+              if (!primary.some((p) => p.pid === appPid)) {
+                throw new Error(`Main app pid=${appPid} not found in run processes before hardKill`)
+              }
+              const hostPids = primary.filter((p) => /^orca-terminal-host/i.test(p.name)).map((p) => p.pid)
+              const pairOut = this.killProcsByList(primary, deadline)
+              await sleep(700)
+              const rest = this.listRunProcesses()
+              if (rest.length > 0) {
+                this.killProcsByList(rest, 0)
+                await sleep(700)
+              }
+              const remaining = this.listRunProcesses()
+              this.child = null
+              return { appPid, hostPids, pairOut, remaining: remaining.length }
+            }
+
+            async cleanup(logTag = null) {
+              try {
+                if (this.child || this.browser) await this.stopGraceful()
+              } catch {}
+              const left = this.listRunProcesses()
+              if (left.length > 0) this.killProcsByList(left, 0)
+              if (logTag) this.saveLogs(logTag)
+              await this.stopServers()
+            }
+
+            async dismissPopups() {
+              if (!this.page) return
+              for (let round = 0; round < 5; round++) {
+                const n = await this.page
+                  .evaluate(() => {
+                    let count = 0
+                    for (const b of document.querySelectorAll('button')) {
+                      const t = (b.textContent || '').trim()
+                      const r = b.getBoundingClientRect()
+                      if (r.width <= 0 || r.height <= 0) continue
+                      if (/^(Keep Minimal|Stay in terminal|Got it|Dismiss|Skip|Not now|Later|No thanks|Maybe later)$/i.test(t)) {
+                        b.click()
+                        count++
+                      }
+                    }
+                    return count
+                  })
+                  .catch(() => 0)
+                const dialogs = await this.page.locator('[role="dialog"]:visible').all().catch(() => [])
+                let closedDlg = 0
+                for (const dlg of dialogs) {
+                  const txt = (await dlg.innerText().catch(() => '')) || ''
+                  if (/Codex account switched|Restart \d+ Codex/i.test(txt)) continue
+                  const closeBtn = dlg
+                    .locator('button:has-text("Close"), button[aria-label*="Close" i], button:has-text("Not now"), button:has-text("Maybe later")')
+                    .last()
+          END_FIXTURE
+      - name: Prepare terminal fixture
+        shell: bash
+        run: |
+          cat >> drive.mjs <<'END_FIXTURE'
+                  if (await closeBtn.isVisible().catch(() => false)) {
+                    await closeBtn.click({ force: true, timeout: 1000 }).catch(() => {})
+                    closedDlg++
+                    await sleep(200)
+                  } else {
+                    await this.page.keyboard.press('Escape').catch(() => {})
+                    closedDlg++
+                    await sleep(200)
+                  }
+                }
+                if (await this.page.locator('[data-slot="dialog-overlay"]:visible').first().isVisible().catch(() => false)) {
+                  const anyCodex = await this.page
+                    .locator('[role="dialog"]:visible')
+                    .filter({ hasText: /Codex account switched|Restart \d+ Codex/i })
+                    .count()
+                    .catch(() => 0)
+                  if (!anyCodex) {
+                    await this.page.keyboard.press('Escape').catch(() => {})
+                    closedDlg++
+                    await sleep(200)
+                  }
+                }
+                if (n === 0 && closedDlg === 0) break
+                await sleep(250)
+              }
+            }
+
+            async installToastRecorder() {
+              await this.page.evaluate(() => {
+                if (window.__qaToastObserver) {
+                  try { window.__qaToastObserver.disconnect() } catch {}
+                }
+                window.__qaToastSeenEls = new WeakSet()
+                window.__qaToasts = []
+                const record = () => {
+                  for (const el of document.querySelectorAll('[data-sonner-toast]')) {
+                    const text = (el.textContent || '').replace(/\s+/g, ' ').trim()
+                    if (!text) continue
+                    if (!window.__qaToastSeenEls.has(el)) {
+                      window.__qaToastSeenEls.add(el)
+                      window.__qaToasts.push({ at: Date.now(), text })
+                    }
+                  }
+                }
+                record()
+                const obs = new MutationObserver(record)
+                obs.observe(document.body, { childList: true, subtree: true, characterData: true })
+                window.__qaToastObserver = obs
+              })
+            }
+
+            async clearToasts() {
+              await this.page
+                .evaluate(() => {
+                  for (const b of document.querySelectorAll(
+                    '[data-sonner-toast] button[aria-label*="Close" i], [data-sonner-toast] [data-close-button]'
+                  )) {
+                    b.click()
+                  }
+                })
+                .catch(() => {})
+              await sleep(300)
+              await this.installToastRecorder()
+            }
+
+            async rpc(method, params = {}) {
+              const resp = await this.page.evaluate((a) => window.api.runtime.call(a), { method, params })
+              if (!resp || resp.ok === false) throw new Error(`RPC ${method} failed: ${JSON.stringify(resp)}`)
+              return resp.result ?? resp.data ?? resp
+            }
+
+            async addRepo() {
+              await this.page.evaluate((p) => window.api.repos.add({ path: p, kind: 'git' }), this.repoDir)
+              await sleep(1200)
+            }
+
+            async ptys() {
+              return await this.page.evaluate(() => window.api.pty.listSessions())
+            }
+
+            async getScreenText(ptyId) {
+              return await this.page.evaluate(async (id) => {
+                try {
+                  const s = await window.api.pty.getMainBufferSnapshot(id)
+                  const raw =
+                    typeof s === 'string'
+                      ? s
+                      : [s?.data, s?.frameRestoreAnsi, s?.scrollbackAnsi, s?.snapshotAnsi, s?.text]
+                          .filter((v) => typeof v === 'string' && v.length > 0)
+                          .join('\n')
+                  return raw
+                    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+                    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+                    .replace(/\x1b[@-Z\\-_]/g, '')
+                } catch {
+                  return ''
+                }
+              }, ptyId)
+            }
+
+            async waitScreen(ptyId, regex, timeoutMs = 30_000) {
+              const dead = Date.now() + timeoutMs
+              let last = ''
+              while (Date.now() < dead) {
+                last = await this.getScreenText(ptyId)
+                if (regex.test(last)) return { matched: true, text: last }
+                await sleep(250)
+              }
+              return { matched: false, text: last }
+            }
+
+            async sendPrompt(ptyId, text) {
+              await this.page.evaluate(({ id, t }) => window.api.pty.write(id, t, 'driving'), { id: ptyId, t: text })
+              await sleep(300)
+              await this.page.evaluate((id) => window.api.pty.write(id, '\r', 'driving'), ptyId)
+            }
+
+            async acceptHooksReviewIfShown(ptyId, waitMs = 6000) {
+              const until = Date.now() + waitMs
+              while (Date.now() < until) {
+                const screen = (await this.getScreenText(ptyId)).replace(/\s+/g, '')
+                if (screen.includes('Hooksneedreview') && screen.includes('Trustallandcontinue')) {
+                  log(`Accepting Codex hook review prompt on ${ptyId}`)
+                  await this.sendPrompt(ptyId, '2')
+                  await sleep(1500)
+                  return true
+                }
+                if (/forshortcuts|Workedfor|AskCodex/.test(screen)) return false
+                await sleep(250)
+              }
+              return false
+            }
+
+            async waitTurn(fromIdx, marker, timeoutMs = 45_000) {
+              const dead = Date.now() + timeoutMs
+              while (Date.now() < dead) {
+                const entries = this.codexInferences(fromIdx)
+                const hit = entries.find((e) => !marker || String(e.lastUser || '').includes(marker))
+                if (hit) {
+                  const hosts = this.listHostProcs().map((h) => h.pid)
+                  log(JSON.stringify({ turn: marker, acct: hit.account, prev: hit.earlierTurns, id: hit.threadId, hosts }))
+                  return hit
+                }
+                await sleep(200)
+              }
+              const body = await this.page?.locator('body').innerText().catch(() => '')
+              log(`TIMEOUT waitTurn(${marker}) body=${String(body).slice(-600)}`)
+              throw new Error(`Timeout waiting for Codex turn marker=${marker}`)
+            }
+
+            async readNotices(ptyIds = []) {
+              const dialogs = await this.page
+                .evaluate(() =>
+                  [...document.querySelectorAll('[role="dialog"]')]
+                    .filter((el) => {
+                      const r = el.getBoundingClientRect()
+                      return r.width > 0 && r.height > 0
+                    })
+                    .map((el) => (el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 300))
+                )
+                .catch(() => [])
+              const alerts = await this.page
+                .evaluate(() =>
+                  [...document.querySelectorAll('[role="alert"], [role="status"]')]
+                    .filter((el) => {
+                      const r = el.getBoundingClientRect()
+                      return r.width > 0 && r.height > 0
+                    })
+                    .map((el) => (el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 300))
+                )
+                .catch(() => [])
+              const toasts = await this.page.evaluate(() => (window.__qaToasts || []).map((t) => t.text)).catch(() => [])
+              const visible = await this.page
+                .evaluate(() => {
+                  const lines = document.body.innerText
+                    .split('\n')
+                    .filter((t) => /session|unavailable|credentials|account|restart|could not start|couldn.t start/i.test(t))
+                    .slice(-12)
+                  const panes = [...document.querySelectorAll('[data-terminal-pane]')]
+                    .map((e) => (e.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 240))
+                    .filter(Boolean)
+                    .slice(0, 4)
+                  return [...lines, ...panes]
+                })
+                .catch(() => [])
+              const headers = {}
+              for (const id of ptyIds) {
+                const txt = await this.getScreenText(id)
+                const m = txt.match(/---[^-\n]+---/g)
+                if (m && m.length > 0) headers[id] = [...new Set(m)]
+              }
+              return { dialogs, alerts, toasts, visible, headers }
+            }
+
+            async getAgentStatusByPaneKey() {
+              return await this.page
+                .evaluate(async () => {
+                  const snap = await window.api.agentStatus?.getSnapshot?.().catch(() => null)
+                  if (!snap) return {}
+                  const out = {}
+                  const items = Array.isArray(snap) ? snap : Object.values(snap.byPaneKey || snap.panes || snap || {})
+                  for (const x of items) {
+                    if (x && x.paneKey) {
+                      out[x.paneKey] = {
+                        status: x.status ?? null,
+                        id: x.providerSession?.id ?? null,
+                        transcriptPath: x.providerSession?.transcriptPath ?? null
+                      }
+                    }
+                  }
+                  return out
+                })
+                .catch(() => ({}))
+            }
+
+            async snap(fileName) {
+              const outPath = path.join(OUT_DIR, fileName)
+              const { data } = await this.cdp.send('Page.captureScreenshot', { format: 'png' })
+              fs.writeFileSync(outPath, Buffer.from(data, 'base64'))
+              log(`Saved screenshot ${fileName}`)
+              return outPath
+            }
+
+            async selectAccountAPI(accountId) {
+              await this.page.evaluate((id) => window.api.codexAccounts.select({ accountId: id, runtime: 'host' }), accountId)
+              await sleep(900)
+            }
+
+            async waitForNoticeDialog(timeoutMs = 15_000) {
+              const d = this.page.locator('[role="dialog"]:has-text("Codex account switched"):visible').first()
+              await d.waitFor({ state: 'visible', timeout: timeoutMs })
+              const text = (await d.innerText()).replace(/\s+/g, ' ').trim()
+              return { locator: d, text }
+            }
+
+            async clickRestart(all = false) {
+              const { locator: d, text } = await this.waitForNoticeDialog()
+              const btn = d
+                .locator('button:visible')
+                .filter({ hasText: all ? /Restart all/i : /^Restart$/i })
+                .first()
+              await btn.click({ force: true, timeout: 8_000 })
+              await sleep(800)
+              const confirm = this.page
+                .locator('[role="dialog"]:visible')
+                .filter({ hasText: /Restart \d+ Codex session/i })
+                .first()
+              if (await confirm.isVisible().catch(() => false)) {
+                await confirm.getByRole('button', { name: /Restart all/i }).first().click({ force: true })
+              }
+              return text
+            }
+
+            async clickKeepOld(timeoutMs = 15_000) {
+              const { locator: d, text } = await this.waitForNoticeDialog(timeoutMs)
+              await d.locator('button:visible').filter({ hasText: /Keep/i }).first().click({ force: true, timeout: 8_000 })
+              await sleep(600)
+              return text
+            }
+
+            async waitChangedPtys(oldIds, count, timeoutMs = 40_000) {
+              const oldSet = new Set(oldIds)
+              const dead = Date.now() + timeoutMs
+              while (Date.now() < dead) {
+                const cur = (await this.ptys()).filter((p) => !oldSet.has(p.id))
+                if (cur.length >= count) return cur
+                await sleep(250)
+              }
+              throw new Error(`Timeout waiting for ${count} new PTY(s)`)
+            }
+
+            async wakeTerminals(expectedCount, timeoutMs = 35_000) {
+              const dead = Date.now() + timeoutMs
+              while (Date.now() < dead) {
+                const cur = await this.ptys()
+                if (cur.length >= expectedCount) return cur
+                await this.dismissPopups()
+                const wakeBtn = this.page
+                  .locator('button:visible')
+                  .filter({ hasText: /Resume this terminal|Wake terminal|Resume terminal|Wake workspace|Wake up|Resume agent|^Wake$|^Resume$|Terminal sleeping/i })
+                  .first()
+                if (await wakeBtn.isVisible().catch(() => false)) {
+                  await wakeBtn.click({ force: true }).catch(() => {})
+                  await sleep(1500)
+                  continue
+                }
+                const tabs = await this.page.locator('[data-tab-id]:visible').all()
+                for (const tab of tabs) {
+                  await tab.click({ position: { x: 34, y: 13 }, force: true, timeout: 1500 }).catch(() => {})
+                  await sleep(1200)
+                  if ((await this.ptys()).length >= expectedCount) break
+                }
+                if ((await this.ptys()).length >= expectedCount) return await this.ptys()
+                const wsBtn = this.page
+                  .locator('button:visible, [role="button"]:visible')
+                  .filter({ hasText: /sample-repo|main/i })
+                  .first()
+                if (await wsBtn.isVisible().catch(() => false)) {
+                  await wsBtn.click({ force: true }).catch(() => {})
+                  await sleep(1200)
+                }
+                await sleep(500)
+              }
+              return await this.ptys()
+            }
+
+            async launchCodexPane(marker, labelText = 'Hello') {
+              const beforeRolls = new Set(this.listAllRollouts().filter((r) => r.threadId).map((r) => r.threadId))
+              const logIdx = this.readServerLog().length
+              const launch = await this.rpc('agent.launch', {
+                agent: 'codex',
+                surface: 'terminal',
+                target: { kind: 'existing', worktree: `path:${this.repoDir}` },
+                prompt: { text: `${labelText} [CHECK_MARKER=${marker}]`, delivery: 'submit' },
+                presentation: 'focused'
+              })
+              const paneKey = launch?.outcome?.paneKey ?? launch?.paneKey
+              let pty = null
+              const pDead = Date.now() + 30_000
+              while (Date.now() < pDead) {
+                pty = (await this.ptys()).find((p) => p.paneKey === paneKey)
+                if (pty) break
+                await sleep(200)
+              }
+              if (!pty) throw new Error(`PTY not found for paneKey=${paneKey}`)
+              await this.acceptHooksReviewIfShown(pty.id, 6000)
+              const turn = await this.waitTurn(logIdx, marker, 50_000)
+              await this.waitScreen(pty.id, /Worked for|Ask Codex|for shortcuts/i, 20_000)
+              await sleep(1200)
+              await this.dismissPopups()
+              const statuses = await this.getAgentStatusByPaneKey()
+              const roll = this.listAllRollouts().find((r) => r.threadId && !beforeRolls.has(r.threadId)) || null
+              const convId = turn.threadId || statuses[paneKey]?.id || roll?.threadId || null
+              return {
+                ptyId: pty.id,
+                paneKey,
+                convId,
+                marker,
+                turn: {
+                  account: turn.account,
+                  codexHome: relTo(this.runDir, turn.codexHome),
+                  earlierTurns: turn.earlierTurns,
+                  userTurnCount: turn.userTurnCount,
+                  threadId: turn.threadId
+                }
+              }
+            }
+
+            async doTurn(ptyId, paneKey, marker, expectedMarkers = [], label = 'Followup') {
+              await this.acceptHooksReviewIfShown(ptyId, 6000)
+              await this.waitScreen(ptyId, /for shortcuts|Ask Codex|Worked for/i, 25_000)
+              await sleep(600)
+              const idx = this.readServerLog().length
+              await this.sendPrompt(ptyId, `${label} [CHECK_MARKER=${marker}]`)
+              const turn = await this.waitTurn(idx, marker, 45_000)
+              await this.waitScreen(ptyId, new RegExp(`MARKER_ECHO:${marker}|Worked for`, 'i'), 15_000)
+              await sleep(1200)
+              const statuses = await this.getAgentStatusByPaneKey()
+              const procs = this.listCodexProcs()
+              const convId = turn.threadId || statuses[paneKey]?.id || procs.find((p) => p.resumeId)?.resumeId || null
+              const rolloutIds = [
+                ...new Set(
+                  this.listAllRollouts()
+                    .filter((r) => r.file.endsWith('.jsonl') && fs.readFileSync(r.file, 'utf8').includes(marker))
+                    .map((r) => r.threadId)
+                )
+              ]
+              const allTexts = turn.allUserTexts || []
+              const missingMarkers = expectedMarkers.filter((mk) => !allTexts.some((u) => u.includes(mk)))
+              return {
+                ptyId,
+                paneKey,
+                marker,
+                convId,
+                rolloutIds,
+                resumeIds: procs.map((p) => p.resumeId).filter(Boolean),
+                account: turn.account,
+                codexHome: relTo(this.runDir, turn.codexHome),
+                earlierTurns: turn.earlierTurns,
+                userTurnCount: turn.userTurnCount,
+                hasAllOrigMarkers: missingMarkers.length === 0,
+                missingMarkers,
+                hosts: this.listHostProcs().map((h) => h.pid)
+              }
+            }
+          }
+
+          async function bootRestoreSingle(env, bootLabel, tracked, expectedMarkers, opts = {}) {
+            const launchInfo = await env.launch(bootLabel, opts.binOverride || null)
+            try {
+              await sleep(2500)
+              const ptys = await env.wakeTerminals(1, 35_000)
+              if (ptys.length < 1) throw new Error(`${bootLabel}: expected 1 PTY, got 0`)
+              const pty = ptys.find((p) => p.paneKey === tracked.paneKey) || ptys[0]
+              const m = `${env.name.toUpperCase()}_${bootLabel}_${crypto.randomBytes(2).toString('hex')}`
+              const t = await env.doTurn(pty.id, pty.paneKey, m, expectedMarkers, bootLabel)
+              if (opts.shot) await env.snap(opts.shot)
+              const stop = await env.stopGraceful()
+              const records = env.inspectOrcaRecords()
+              return { bootLabel, launchInfo, turn: t, stop, records }
+          END_FIXTURE
+      - name: Prepare terminal fixture
+        shell: bash
+        run: |
+          cat >> drive.mjs <<'END_FIXTURE'
+            } catch (err) {
+              await env.stopGraceful().catch(() => {})
+              throw err
+            }
+          }
+
+          // C1: terminal started on B, three quits and starts: B, same conversation
+          async function runC1() {
+            const env = new CaseEnv('c1')
+            try {
+              await env.prepare(['--initial-account', 'fake-acct-b'])
+              const boots = []
+              const markers = []
+              const l1 = await env.launch('boot1')
+              await env.addRepo()
+              const m1 = `C1_T1_${crypto.randomBytes(2).toString('hex')}`
+              markers.push(m1)
+              const p = await env.launchCodexPane(m1, 'C1 start on B')
+              const links = env.checkSharedHistoryLinks()
+              const st1 = await env.stopGraceful()
+              boots.push({ bootLabel: 'boot1', launchInfo: l1, pane: p, stop: st1, records: env.inspectOrcaRecords() })
+              for (let i = 2; i <= 4; i++) {
+                const b = await bootRestoreSingle(env, `boot${i}`, p, [...markers], i === 4 ? { shot: 'c1-boot4.png' } : {})
+                markers.push(b.turn.marker)
+                boots.push(b)
+              }
+              const ok =
+                p.turn.account === 'B' &&
+                boots.slice(1).every(
+                  (b, idx) =>
+                    b.stop.graceful &&
+                    b.turn.account === 'B' &&
+                    String(b.turn.codexHome || '').includes('fake-acct-b') &&
+                    b.turn.convId === p.convId &&
+                    b.turn.earlierTurns === idx + 1 &&
+                    b.turn.hasAllOrigMarkers
+                )
+              return { case: 'c1', convId: p.convId, links, boots, sink: env.checkSinkClean(), pass: ok }
+            } finally {
+              await env.cleanup('c1')
+            }
+          }
+
+          // C2: A to B by Restart, two quits
+          async function runC2() {
+            const env = new CaseEnv('c2')
+            try {
+              await env.prepare(['--initial-account', 'fake-acct-a'])
+              const boots = []
+              const markers = []
+              const l1 = await env.launch('boot1')
+              await env.addRepo()
+              const m1 = `C2_T1_${crypto.randomBytes(2).toString('hex')}`
+              markers.push(m1)
+              const p = await env.launchCodexPane(m1, 'C2 start on A')
+              const oldIds = (await env.ptys()).map((x) => x.id)
+              await env.selectAccountAPI('fake-acct-b')
+              const dlg = await env.clickRestart(false)
+              const [moved] = await env.waitChangedPtys(oldIds, 1)
+              const m2 = `C2_T2_${crypto.randomBytes(2).toString('hex')}`
+              const t2 = await env.doTurn(moved.id, moved.paneKey, m2, [...markers], 'C2 after Restart')
+              markers.push(m2)
+              const st1 = await env.stopGraceful()
+              boots.push({ bootLabel: 'boot1', launchInfo: l1, initial: p, dlg, afterRestart: t2, stop: st1, records: env.inspectOrcaRecords() })
+              const tracked = { paneKey: moved.paneKey, convId: p.convId || t2.convId }
+              for (let i = 2; i <= 3; i++) {
+                const b = await bootRestoreSingle(env, `boot${i}`, tracked, [...markers], i === 3 ? { shot: 'c2-boot3.png' } : {})
+                markers.push(b.turn.marker)
+                boots.push(b)
+              }
+              const ok =
+                p.turn.account === 'A' &&
+                t2.account === 'B' &&
+                t2.hasAllOrigMarkers &&
+                boots.slice(1).every(
+                  (b, idx) =>
+                    b.stop.graceful &&
+                    b.turn.account === 'B' &&
+                    String(b.turn.codexHome || '').includes('fake-acct-b') &&
+                    b.turn.convId === tracked.convId &&
+                    b.turn.earlierTurns === idx + 2 &&
+                    b.turn.hasAllOrigMarkers
+                )
+              return { case: 'c2', convId: tracked.convId, boots, sink: env.checkSinkClean(), pass: ok }
+            } finally {
+              await env.cleanup('c2')
+            }
+          }
+
+          // C3: sleep and wake twice (terminal sleep then workspace sleep, twice)
+          async function runC3() {
+            const env = new CaseEnv('c3')
+            try {
+              await env.prepare(['--initial-account', 'fake-acct-b'])
+              const l1 = await env.launch('boot1')
+              await env.addRepo()
+              const m1 = `C3_T1_${crypto.randomBytes(2).toString('hex')}`
+              const markers = [m1]
+              const p = await env.launchCodexPane(m1, 'C3 start on B')
+              const cycles = []
+              const workspace = p.ptyId.split('@@')[0]
+              const tabId = p.paneKey.split(':')[0]
+              for (let cy = 1; cy <= 2; cy++) {
+                const tsRes = await env.rpc('terminal.sleep', { worktree: `path:${env.repoDir}` })
+                await sleep(2500)
+                const ptysAfterTerm = (await env.ptys()).length
+                if (!ptysAfterTerm) {
+                  await env.rpc('layout.apply', { command: { type: 'startPane', workspace, tabId, paneKey: p.paneKey } })
+                  await sleep(1500)
+                }
+                const [w1] = await env.wakeTerminals(1, 30_000)
+                const mT = `C3_CY${cy}_TERM_${crypto.randomBytes(2).toString('hex')}`
+                const tT = await env.doTurn(w1.id, w1.paneKey, mT, [...markers], `C3 cy${cy} term`)
+                markers.push(mT)
+
+                const wsRes = await env.rpc('worktree.sleep', { worktree: `path:${env.repoDir}` })
+                await sleep(2500)
+                const ptysAfterWs = (await env.ptys()).length
+                await env.rpc('layout.apply', { command: { type: 'startPane', workspace, tabId, paneKey: p.paneKey } })
+                await sleep(1500)
+                const [w2] = await env.wakeTerminals(1, 30_000)
+                const mW = `C3_CY${cy}_WS_${crypto.randomBytes(2).toString('hex')}`
+                const tW = await env.doTurn(w2.id, w2.paneKey, mW, [...markers], `C3 cy${cy} ws`)
+                markers.push(mW)
+                cycles.push({ cy, tsRes, ptysAfterTerm, tT, wsRes, ptysAfterWs, tW })
+              }
+              await env.snap('c3-after-sleeps.png')
+              const stop = await env.stopGraceful()
+              const ok =
+                p.turn.account === 'B' &&
+                cycles.every(
+                  (c, idx) =>
+                    c.ptysAfterTerm === 0 &&
+                    c.ptysAfterWs === 0 &&
+                    c.tT.account === 'B' &&
+                    c.tW.account === 'B' &&
+                    c.tT.convId === p.convId &&
+                    c.tW.convId === p.convId &&
+                    c.tT.earlierTurns === idx * 2 + 1 &&
+                    c.tW.earlierTurns === idx * 2 + 2 &&
+                    c.tT.hasAllOrigMarkers &&
+                    c.tW.hasAllOrigMarkers
+                )
+              return { case: 'c3', launchInfo: l1, initial: p, cycles, stop, records: env.inspectOrcaRecords(), sink: env.checkSinkClean(), pass: ok }
+            } finally {
+              await env.cleanup('c3')
+            }
+          }
+
+          // C4: kill Orca and its service, start: B
+          async function runC4() {
+            const env = new CaseEnv('c4')
+            try {
+              await env.prepare(['--initial-account', 'fake-acct-a'])
+              const l1 = await env.launch('boot1')
+              await env.addRepo()
+              const m1 = `C4_T1_${crypto.randomBytes(2).toString('hex')}`
+              const p = await env.launchCodexPane(m1, 'C4 start on A')
+              const oldIds = (await env.ptys()).map((x) => x.id)
+              await env.selectAccountAPI('fake-acct-b')
+              await env.clickRestart(false)
+              const [moved] = await env.waitChangedPtys(oldIds, 1)
+              const m2 = `C4_T2_${crypto.randomBytes(2).toString('hex')}`
+              const t2 = await env.doTurn(moved.id, moved.paneKey, m2, [m1], 'C4 on B before kill')
+              await sleep(1500)
+              const hostsBeforeKill = env.listHostProcs().map((h) => h.pid)
+              const killRes = await env.hardKill(0)
+              await sleep(1500)
+              const tracked = { paneKey: moved.paneKey, convId: p.convId || t2.convId }
+              const b2 = await bootRestoreSingle(env, 'after_kill', tracked, [m1, m2], { shot: 'c4-after-kill.png' })
+              const hostsAfterKill = b2.turn.hosts
+              const newHost = hostsAfterKill.length > 0 && hostsAfterKill.every((pid) => !hostsBeforeKill.includes(pid))
+              const ok =
+                p.turn.account === 'A' &&
+                t2.account === 'B' &&
+                killRes.remaining === 0 &&
+                newHost &&
+                b2.turn.account === 'B' &&
+                String(b2.turn.codexHome || '').includes('fake-acct-b') &&
+                b2.turn.convId === tracked.convId &&
+                b2.turn.earlierTurns === 2 &&
+                b2.turn.hasAllOrigMarkers
+              return { case: 'c4', launchInfo: l1, initial: p, afterRestart: t2, hostsBeforeKill, killRes, afterKill: b2, sink: env.checkSinkClean(), pass: ok }
+            } finally {
+              await env.cleanup('c4')
+            }
+          }
+
+          // C5: Keep old on A while B is selected: A
+          async function runC5() {
+            const env = new CaseEnv('c5')
+            try {
+              await env.prepare(['--initial-account', 'fake-acct-a'])
+              const markers = []
+              const l1 = await env.launch('boot1')
+              await env.addRepo()
+              const m1 = `C5_T1_${crypto.randomBytes(2).toString('hex')}`
+              markers.push(m1)
+              const p = await env.launchCodexPane(m1, 'C5 start on A')
+              await env.selectAccountAPI('fake-acct-b')
+              const dlg = await env.clickKeepOld()
+              const m2 = `C5_T2_${crypto.randomBytes(2).toString('hex')}`
+              const t2 = await env.doTurn(p.ptyId, p.paneKey, m2, [...markers], 'C5 kept on A')
+              markers.push(m2)
+              const st1 = await env.stopGraceful()
+              const boots = [{ bootLabel: 'boot1', launchInfo: l1, initial: p, dlg, afterKeep: t2, stop: st1 }]
+              for (let i = 2; i <= 3; i++) {
+                const b = await bootRestoreSingle(env, `boot${i}`, p, [...markers])
+                markers.push(b.turn.marker)
+                boots.push(b)
+              }
+              const ok =
+                p.turn.account === 'A' &&
+                t2.account === 'A' &&
+                t2.hasAllOrigMarkers &&
+                boots.slice(1).every(
+                  (b, idx) =>
+                    b.stop.graceful &&
+                    b.turn.account === 'A' &&
+                    String(b.turn.codexHome || '').includes('fake-acct-a') &&
+                    b.turn.convId === p.convId &&
+                    b.turn.earlierTurns === idx + 2 &&
+                    b.turn.hasAllOrigMarkers
+                )
+              return { case: 'c5', convId: p.convId, boots, sink: env.checkSinkClean(), pass: ok }
+            } finally {
+              await env.cleanup('c5')
+            }
+          }
+
+          // C6: System stays System (6a System with B selected + Keep old; 6b A->System by Restart)
+          async function runC6() {
+            let res6a, res6b
+            {
+              const env = new CaseEnv('c6a')
+              try {
+                await env.prepare(['--initial-account', 'null'])
+                const markers = []
+                const l1 = await env.launch('boot1')
+                await env.addRepo()
+                const m1 = `C6A_T1_${crypto.randomBytes(2).toString('hex')}`
+                markers.push(m1)
+                const p = await env.launchCodexPane(m1, 'C6a start on System')
+                await env.selectAccountAPI('fake-acct-b')
+                const dlg = await env.clickKeepOld()
+                const st1 = await env.stopGraceful()
+                const boots = [{ bootLabel: 'boot1', launchInfo: l1, initial: p, dlg, stop: st1 }]
+                for (let i = 2; i <= 3; i++) {
+                  const b = await bootRestoreSingle(env, `boot${i}`, p, [...markers])
+                  markers.push(b.turn.marker)
+                  boots.push(b)
+                }
+                res6a = {
+                  convId: p.convId,
+                  boots,
+                  sink: env.checkSinkClean(),
+                  pass:
+                    p.turn.account === 'System' &&
+                    boots.slice(1).every(
+                      (b, idx) =>
+                        b.stop.graceful &&
+                        b.turn.account === 'System' &&
+                        /[\\/]\.codex$/i.test(String(b.turn.codexHome || '')) &&
+                        b.turn.convId === p.convId &&
+                        b.turn.earlierTurns === idx + 1 &&
+                        b.turn.hasAllOrigMarkers
+                    )
+                }
+              } finally {
+                await env.cleanup('c6a')
+              }
+            }
+            {
+              const env = new CaseEnv('c6b')
+              try {
+                await env.prepare(['--initial-account', 'fake-acct-a'])
+                const markers = []
+                const l1 = await env.launch('boot1')
+                await env.addRepo()
+                const m1 = `C6B_T1_${crypto.randomBytes(2).toString('hex')}`
+                markers.push(m1)
+                const p = await env.launchCodexPane(m1, 'C6b start on A')
+                const oldIds = (await env.ptys()).map((x) => x.id)
+                await env.selectAccountAPI(null)
+                const dlg = await env.clickRestart(false)
+                const [moved] = await env.waitChangedPtys(oldIds, 1)
+                const m2 = `C6B_T2_${crypto.randomBytes(2).toString('hex')}`
+                const t2 = await env.doTurn(moved.id, moved.paneKey, m2, [...markers], 'C6b after Restart to System')
+                markers.push(m2)
+                const st1 = await env.stopGraceful()
+                const tracked = { paneKey: moved.paneKey, convId: p.convId || t2.convId }
+                const b2 = await bootRestoreSingle(env, 'boot2', tracked, [...markers])
+                res6b = {
+                  convId: tracked.convId,
+                  boot1: { launchInfo: l1, initial: p, dlg, afterRestart: t2, stop: st1 },
+                  boot2: b2,
+                  sink: env.checkSinkClean(),
+                  pass:
+                    p.turn.account === 'A' &&
+                    t2.account === 'System' &&
+                    b2.stop.graceful &&
+                    b2.turn.account === 'System' &&
+                    /[\\/]\.codex$/i.test(String(b2.turn.codexHome || '')) &&
+                    b2.turn.convId === tracked.convId &&
+                    b2.turn.earlierTurns === 2 &&
+                    b2.turn.hasAllOrigMarkers
+                }
+              } finally {
+                await env.cleanup('c6b')
+              }
+            }
+            return { case: 'c6', res6a, res6b, pass: res6a.pass && res6b.pass }
+          }
+
+          // C7: removed account refuses, no other login, record kept
+          async function runC7() {
+            const env = new CaseEnv('c7')
+            try {
+              await env.prepare(['--initial-account', 'fake-acct-b'])
+              const l1 = await env.launch('boot1')
+              await env.addRepo()
+              const m1 = `C7_T1_${crypto.randomBytes(2).toString('hex')}`
+              const p = await env.launchCodexPane(m1, 'C7 start on B')
+              const sleepRes = await env.rpc('worktree.sleep', { worktree: `path:${env.repoDir}` })
+              await sleep(2500)
+              const ptysAfterSleep = await env.ptys()
+              if (ptysAfterSleep.length || env.listCodexProcs().length) throw new Error('B not asleep')
+              const removeRes = await env.page.evaluate(() => window.api.codexAccounts.remove({ accountId: 'fake-acct-b' }))
+              await sleep(1200)
+              await env.clearToasts()
+              const logBefore = env.readServerLog().length
+              const workspace = p.ptyId.split('@@')[0]
+              const tabId = p.paneKey.split(':')[0]
+              const wakeRes = await env.page.evaluate(
+                (command) => window.api.runtime.call({ method: 'layout.apply', params: { command } }),
+                { type: 'startPane', workspace, tabId, paneKey: p.paneKey }
+              )
+              await sleep(1800)
+              const saved = Object.values(
+                (await env.page.evaluate(() => window.api.session.get())).sleepingAgentSessionsByPaneKey || {}
+              )[0]
+              if (saved) {
+                await env.rpc('worktree.activate', { worktree: 'id:' + saved.worktreeId, navigation: 'caller' })
+                await sleep(2500)
+              }
+              await env.snap('c7-removed-wake.png')
+              const notices = await env.readNotices()
+              const ptysAfter = await env.ptys()
+              const codexAfter = env.listCodexProcs()
+              const turnsAfter = env.codexInferences(logBefore)
+              const stop = await env.stopGraceful()
+              const recordsAfter = env.inspectOrcaRecords()
+              const joined = JSON.stringify({ notices, wakeRes })
+              const refused = /unavailable|credentials|cannot|can.t|failed/i.test(joined)
+              const retained = JSON.stringify(recordsAfter).includes(p.convId)
+              const ok =
+                p.turn.account === 'B' &&
+                refused &&
+                ptysAfter.length === 0 &&
+                codexAfter.length === 0 &&
+                turnsAfter.length === 0 &&
+                retained
+              return {
+                case: 'c7',
+                launchInfo: l1,
+                initial: p,
+                sleepRes,
+                removeRes,
+                wakeRes,
+                notices,
+                ptysAfter: ptysAfter.length,
+                codexAfter,
+                turnsAfter,
+                stop,
+                recordsAfter,
+                sink: env.checkSinkClean(),
+                pass: ok
+              }
+            } finally {
+              await env.cleanup('c7')
+            }
+          }
+
+          // C8: sharing off and on, no turn missing (8a started on B, 8b moved A->B)
+          async function runC8Variant(variant, movedFromA) {
+            const env = new CaseEnv(variant)
+            try {
+              await env.prepare(['--initial-account', movedFromA ? 'fake-acct-a' : 'fake-acct-b'])
+              const markers = []
+              const l1 = await env.launch('boot1')
+              await env.addRepo()
+              const m1 = `${variant.toUpperCase()}_T1_${crypto.randomBytes(2).toString('hex')}`
+          END_FIXTURE
+      - name: Prepare terminal fixture
+        shell: bash
+        run: |
+          cat >> drive.mjs <<'END_FIXTURE'
+              markers.push(m1)
+              const p = await env.launchCodexPane(m1, `${variant} T1`)
+              const linksInitial = env.checkSharedHistoryLinks()
+              let activePtyId = p.ptyId
+              let activePaneKey = p.paneKey
+              let afterMove = null
+              if (movedFromA) {
+                const oldIds = (await env.ptys()).map((x) => x.id)
+                await env.selectAccountAPI('fake-acct-b')
+                await env.clickRestart(false)
+                const [np] = await env.waitChangedPtys(oldIds, 1)
+                activePtyId = np.id
+                activePaneKey = np.paneKey
+                const mMove = `${variant.toUpperCase()}_TMOVE_${crypto.randomBytes(2).toString('hex')}`
+                afterMove = await env.doTurn(activePtyId, activePaneKey, mMove, [...markers], `${variant} after move`)
+                markers.push(mMove)
+              }
+              await env.page.evaluate(() => window.api.settings.set({ codexShareHistoryAcrossAccounts: false }))
+              await sleep(2500)
+              const mOff = `${variant.toUpperCase()}_TOFF_${crypto.randomBytes(2).toString('hex')}`
+              const tOff = await env.doTurn(activePtyId, activePaneKey, mOff, [...markers], `${variant} sharing off`)
+              markers.push(mOff)
+              const linksAfterOff = env.checkSharedHistoryLinks()
+              const st1 = await env.stopGraceful()
+              const tracked = { paneKey: activePaneKey, convId: p.convId }
+
+              // Boot 2: sharing OFF -> verify all turns on B, sameFile check, send turn, then turn sharing ON
+              const l2 = await env.launch('boot2')
+              await sleep(2500)
+              const [w2] = await env.wakeTerminals(1, 35_000)
+              const sameFileCheck = env.checkSameRolloutFile(tracked.convId, 'fake-acct-b')
+              const mB2 = `${variant.toUpperCase()}_TB2_${crypto.randomBytes(2).toString('hex')}`
+              const tB2 = await env.doTurn(w2.id, w2.paneKey, mB2, [...markers], `${variant} boot2`)
+              markers.push(mB2)
+              await env.page.evaluate(() => window.api.settings.set({ codexShareHistoryAcrossAccounts: true }))
+              await sleep(2500)
+              const linksAfterOn = env.checkSharedHistoryLinks()
+              const st2 = await env.stopGraceful()
+
+              // Boot 3: sharing ON again -> verify NO turn missing
+              const b3 = await bootRestoreSingle(env, 'boot3', tracked, [...markers])
+
+              const expectedBeforeB2 = movedFromA ? 3 : 2
+              const expectedBeforeB3 = movedFromA ? 4 : 3
+              const ok =
+                tOff.account === 'B' &&
+                tOff.hasAllOrigMarkers &&
+                st1.graceful &&
+                st2.graceful &&
+                b3.stop.graceful &&
+                tB2.account === 'B' &&
+                String(tB2.codexHome || '').includes('fake-acct-b') &&
+                tB2.convId === tracked.convId &&
+                tB2.earlierTurns === expectedBeforeB2 &&
+                tB2.hasAllOrigMarkers &&
+                b3.turn.account === 'B' &&
+                String(b3.turn.codexHome || '').includes('fake-acct-b') &&
+                b3.turn.convId === tracked.convId &&
+                b3.turn.earlierTurns === expectedBeforeB3 &&
+                b3.turn.hasAllOrigMarkers
+              return {
+                variant,
+                convId: tracked.convId,
+                linksInitial,
+                linksAfterOff,
+                linksAfterOn,
+                sameFileCheck,
+                boot1: { launchInfo: l1, initial: p, afterMove, tOff, stop: st1 },
+                boot2: { launchInfo: l2, turn: tB2, stop: st2 },
+                boot3: b3,
+                sink: env.checkSinkClean(),
+                pass: ok
+              }
+            } finally {
+              await env.cleanup(variant)
+            }
+          }
+
+          async function runC8() {
+            const res8a = await runC8Variant('c8a', false)
+            const res8b = await runC8Variant('c8b', true)
+            return { case: 'c8', res8a, res8b, pass: res8a.pass && res8b.pass }
+          }
+
+          // C9: Restart to B and end everything about 5 s later before any message: B
+          async function runC9() {
+            const env = new CaseEnv('c9')
+            try {
+              await env.prepare(['--initial-account', 'fake-acct-a'])
+              const l1 = await env.launch('boot1')
+              await env.addRepo()
+              const m1 = `C9_T1_${crypto.randomBytes(2).toString('hex')}`
+              const p = await env.launchCodexPane(m1, 'C9 start on A')
+              const oldIds = (await env.ptys()).map((x) => x.id)
+              await env.selectAccountAPI('fake-acct-b')
+              const restartAt = Date.now()
+              const dlg = await env.clickRestart(false)
+              const [moved] = await env.waitChangedPtys(oldIds, 1)
+              const hostsBeforeKill = env.listHostProcs().map((h) => h.pid)
+              const deadline = restartAt + 5200
+              const remain = deadline - Date.now()
+              if (remain > 1500) await sleep(remain - 1200)
+              const killRes = await env.hardKill(deadline)
+              const elapsedMs = Date.now() - restartAt
+              await sleep(1500)
+              const tracked = { paneKey: moved.paneKey, convId: p.convId }
+              const b2 = await bootRestoreSingle(env, 'after_5s_kill', tracked, [m1])
+              const newHost = b2.turn.hosts.length > 0 && b2.turn.hosts.every((pid) => !hostsBeforeKill.includes(pid))
+              const ok =
+                p.turn.account === 'A' &&
+                killRes.remaining === 0 &&
+                newHost &&
+                b2.turn.account === 'B' &&
+                String(b2.turn.codexHome || '').includes('fake-acct-b') &&
+                b2.turn.convId === p.convId &&
+                b2.turn.earlierTurns === 1 &&
+                b2.turn.hasAllOrigMarkers
+              return { case: 'c9', launchInfo: l1, initial: p, dlg, elapsedMs, hostsBeforeKill, killRes, afterKill: b2, sink: env.checkSinkClean(), pass: ok }
+            } finally {
+              await env.cleanup('c9')
+            }
+          }
+
+          // C10: data folder moved, junction in its place: B
+          async function runC10() {
+            const env = new CaseEnv('c10')
+            try {
+              await env.prepare(['--initial-account', 'fake-acct-b'])
+              const movedDst = path.join(env.runDir, 'moved data café')
+              fs.renameSync(env.userData, movedDst)
+              fs.symlinkSync(movedDst, env.userData, 'junction')
+              const isJunction = fs.lstatSync(env.userData).isSymbolicLink()
+              const resolvedPath = relTo(env.runDir, fs.realpathSync(env.userData))
+              log(`C10 junction=${isJunction} target=${resolvedPath}`)
+              const markers = []
+              const l1 = await env.launch('boot1')
+              await env.addRepo()
+              const m1 = `C10_T1_${crypto.randomBytes(2).toString('hex')}`
+              markers.push(m1)
+              const p = await env.launchCodexPane(m1, 'C10 start on B via junction')
+              const st1 = await env.stopGraceful()
+              const boots = [{ bootLabel: 'boot1', launchInfo: l1, initial: p, stop: st1 }]
+              for (let i = 2; i <= 3; i++) {
+                const b = await bootRestoreSingle(env, `boot${i}`, p, [...markers], i === 3 ? { shot: 'c10-boot3.png' } : {})
+                markers.push(b.turn.marker)
+                boots.push(b)
+              }
+              const ok =
+                isJunction &&
+                p.turn.account === 'B' &&
+                boots.slice(1).every(
+                  (b, idx) =>
+                    b.stop.graceful &&
+                    b.turn.account === 'B' &&
+                    String(b.turn.codexHome || '').includes('fake-acct-b') &&
+                    b.turn.convId === p.convId &&
+                    b.turn.earlierTurns === idx + 1 &&
+                    b.turn.hasAllOrigMarkers
+                )
+              return { case: 'c10', isJunction, resolvedPath, convId: p.convId, boots, sink: env.checkSinkClean(), pass: ok }
+            } finally {
+              await env.cleanup('c10')
+            }
+          }
+
+          function makeFakeAgyCred(sub, gen) {
+            const email = `${sub}@example.invalid`
+            const claims = { iss: 'https://accounts.google.com', sub, email, email_verified: true, iat: gen }
+            return JSON.stringify({
+              auth_method: 'consumer',
+              id_token: `e30.${Buffer.from(JSON.stringify(claims)).toString('base64url')}.synthetic`,
+              token: {
+                access_token: `synthetic-${sub}-${gen}`,
+                refresh_token: `refresh-${sub}-${gen}`,
+                expiry: `2030-01-01T00:00:${String(gen).padStart(2, '0')}Z`
+              }
+            })
+          }
+
+          // Windows Antigravity check: accounts that are not selected are not read
+          async function runUsage() {
+            const env = new CaseEnv('usage')
+            try {
+              await env.prepare()
+              if (!AGY_STUB_EXE || !fs.existsSync(AGY_STUB_EXE)) {
+                throw new Error(`Missing AGY_STUB_EXE: ${AGY_STUB_EXE}`)
+              }
+              const agyExe = AGY_STUB_EXE
+              const callsFile = path.join(path.dirname(agyExe), 'agy-calls.jsonl')
+              if (fs.existsSync(callsFile)) fs.unlinkSync(callsFile)
+              const verOut = execFileSync(agyExe, ['--version'], { encoding: 'utf8' }).trim()
+              log(`agy.exe --version => ${verOut}`)
+
+              await env.launch('usage')
+              await env.rpc('settings.mutateAgentLaunch', { type: 'command', agent: 'antigravity', value: agyExe })
+              const tokFile = path.join(env.homeDir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token')
+              fs.mkdirSync(path.dirname(tokFile), { recursive: true })
+              const ids = {}
+              for (const sub of ['a', 'b', 'c']) {
+                fs.writeFileSync(tokFile, makeFakeAgyCred(sub, Object.keys(ids).length + 1))
+                const state = await env.rpc('accounts.antigravityAddCurrent', { runtime: 'host' })
+                ids[sub] = state.accounts.find((a) => a.email === `${sub}@example.invalid`).id
+              }
+              await env.rpc('accounts.antigravitySelect', { target: { runtime: 'host' }, accountId: ids.a, runningSessions: 'keep' })
+              await sleep(2000)
+
+              const readCalls = () =>
+                fs.existsSync(callsFile)
+                  ? fs
+                      .readFileSync(callsFile, 'utf8')
+                      .split(/\r?\n/)
+                      .filter(Boolean)
+                      .map((l) => JSON.parse(l))
+                  : []
+              const setupCalls = readCalls()
+              const observations = []
+              for (let i = 0; i < 2; i++) {
+                if (i > 0) {
+                  const st = await env.stopGraceful()
+                  if (!st.graceful) throw new Error('usage quit not graceful')
+                  await env.launch('reopen')
+                }
+                await env.dismissPopups()
+                const state = await env.rpc('accounts.antigravityList', { runtime: 'host' })
+                const vaultFile = path.join(env.userData, 'antigravity-accounts', 'vault')
+                const beforeBuf = fs.readFileSync(vaultFile)
+                const beforeMtime = fs.statSync(vaultFile).mtimeMs
+                const callIdxBefore = readCalls().length
+                await env.page.locator('button[data-usage-trigger]').first().click({ timeout: 8000 })
+                await sleep(3500)
+                const panel = env.page.locator('[role=menu]').last()
+                const panelText = await panel.innerText({ timeout: 5000 })
+                const visible = /Antigravity/i.test(panelText)
+                const box = await panel.boundingBox()
+                if (box) {
+                  await env.page.screenshot({ path: path.join(OUT_DIR, `usage-menu-${i}.png`), clip: box })
+                }
+                const afterBuf = fs.readFileSync(vaultFile)
+                const afterMtime = fs.statSync(vaultFile).mtimeMs
+                const calls = readCalls().slice(callIdxBefore)
+                observations.push({
+                  open: i,
+                  visible,
+                  saved: state.accounts.length,
+                  selectedA: state.selectedAccountId === ids.a,
+                  unchanged: beforeBuf.equals(afterBuf) && beforeMtime === afterMtime,
+                  calls
+                })
+              }
+              const ok = observations.every(
+                (o) =>
+                  o.visible &&
+                  o.saved === 3 &&
+                  o.selectedA &&
+                  o.unchanged &&
+                  o.calls.every((c) => !c.usage || c.who === 'a')
+              )
+              return { case: 'usage', verOut, setupCalls, observations, sink: env.checkSinkClean(), pass: ok }
+            } finally {
+              await env.cleanup('usage')
+            }
+          }
+
+          // H1: Packaged v1.4.327 seeds wrong record (opens on System); v1.4.328 opens on B, System stays System, removed B refuses twice
+          async function runH1() {
+            if (!PREV_ORCA_BIN) throw new Error('PREV_ORCA_BIN required for H1')
+            const runsRoot = path.join(QA_ROOT, 'runs')
+            fs.mkdirSync(runsRoot, { recursive: true })
+            const dirA = path.join(runsRoot, 'h1a-fixed')
+            const snapA = path.join(runsRoot, 'h1a-snap')
+            const dirB = path.join(runsRoot, 'h1b-fixed')
+            const stateFile = path.join(runsRoot, 'h1-state.json')
+            for (const d of [dirA, snapA, dirB]) {
+              if (fs.existsSync(d)) fs.rmSync(d, { recursive: true, force: true })
+            }
+
+            let seedA
+            {
+              const env = new CaseEnv('h1a-seed', dirA)
+              try {
+                await env.prepare(['--initial-account', 'fake-acct-a'])
+                const l1 = await env.launch('prev-seed', PREV_ORCA_BIN)
+                await env.addRepo()
+                const m1 = `H1A_T1_${crypto.randomBytes(2).toString('hex')}`
+                const p = await env.launchCodexPane(m1, 'H1a prev start on A')
+                const oldIds = (await env.ptys()).map((x) => x.id)
+                await env.selectAccountAPI('fake-acct-b')
+                await env.clickRestart(false)
+                const [moved] = await env.waitChangedPtys(oldIds, 1)
+                const m2 = `H1A_T2_${crypto.randomBytes(2).toString('hex')}`
+                const t2 = await env.doTurn(moved.id, moved.paneKey, m2, [m1], 'H1a prev turn on B')
+                const st = await env.stopGraceful()
+                if (!st.graceful) throw new Error('h1a seed quit not graceful')
+                seedA = {
+                  launchInfo: l1,
+                  paneKey: moved.paneKey,
+                  convId: p.convId || t2.convId,
+                  m1,
+                  m2,
+                  initialA: p.turn,
+                  afterRestartB: t2,
+                  recordsAfterSeed: env.inspectOrcaRecords()
+                }
+              } finally {
+                await env.cleanup('h1a-seed')
+              }
+            }
+
+            mirrorDirPreserveJunctions(dirA, snapA)
+
+            let baseOldBehavior
+            {
+              const env = new CaseEnv('h1a-prev-check', dirA)
+              try {
+                await env.attachServersOnly()
+                const b = await bootRestoreSingle(env, 'prev-reopen', seedA, [seedA.m1, seedA.m2], {
+                  binOverride: PREV_ORCA_BIN,
+                  shot: 'h1-old-bug.png'
+                })
+                baseOldBehavior = {
+                  ...b,
+                  reproducedOldBug: b.turn.account === 'System' && /[\\/]\.codex$/i.test(String(b.turn.codexHome || '')),
+                  sink: env.checkSinkClean()
+                }
+              } finally {
+                await env.cleanup('h1a-prev-check')
+              }
+            }
+
+            // Restore pristine v1.4.327 dirA
+            mirrorDirPreserveJunctions(snapA, dirA)
+
+            let seedB
+            {
+              const env = new CaseEnv('h1b-seed', dirB)
+              try {
+                await env.prepare(['--initial-account', 'null'])
+                const l1 = await env.launch('prev-sys-seed', PREV_ORCA_BIN)
+                await env.addRepo()
+                const m1 = `H1B_T1_${crypto.randomBytes(2).toString('hex')}`
+                const p = await env.launchCodexPane(m1, 'H1b prev start on System')
+                await env.selectAccountAPI('fake-acct-b')
+                await env.clickKeepOld().catch(() => {})
+                await sleep(800)
+                const st = await env.stopGraceful()
+                if (!st.graceful) throw new Error('h1b seed quit not graceful')
+                seedB = { launchInfo: l1, paneKey: p.paneKey, convId: p.convId, m1, initialSys: p.turn, recordsAfterSeed: env.inspectOrcaRecords() }
+              } finally {
+                await env.cleanup('h1b-seed')
+              }
+            }
+
+            fs.writeFileSync(stateFile, JSON.stringify({ seedA, seedB, dirA, snapA, dirB }, null, 2))
+
+            // Part 1 on new build: pristine dirA -> opens on B, same convId, repairs last-status.db
+            let headA
+            {
+              const env = new CaseEnv('h1a-head', dirA)
+              try {
+                await env.attachServersOnly()
+                const b = await bootRestoreSingle(env, 'head-repaired', seedA, [seedA.m1, seedA.m2], { shot: 'h1-head-repaired.png' })
+                headA = {
+                  ...b,
+                  sink: env.checkSinkClean(),
+                  pass:
+                    b.stop.graceful &&
+                    b.turn.account === 'B' &&
+                    String(b.turn.codexHome || '').includes('fake-acct-b') &&
+                    b.turn.convId === seedA.convId &&
+                    b.turn.earlierTurns === 2 &&
+                    b.turn.hasAllOrigMarkers
+                }
+              } finally {
+                await env.cleanup('h1a-head')
+              }
+            }
+
+            // Part 2 on new build: real System stays System
+            let headB
+            {
+              const env = new CaseEnv('h1b-head', dirB)
+              try {
+                await env.attachServersOnly()
+                const b = await bootRestoreSingle(env, 'head-sys', seedB, [seedB.m1])
+                headB = {
+                  ...b,
+                  sink: env.checkSinkClean(),
+          END_FIXTURE
+      - name: Prepare terminal fixture
+        shell: bash
+        run: |
+          cat >> drive.mjs <<'END_FIXTURE'
+                  pass:
+                    b.stop.graceful &&
+                    b.turn.account === 'System' &&
+                    /[\\/]\.codex$/i.test(String(b.turn.codexHome || '')) &&
+                    b.turn.convId === seedB.convId &&
+                    b.turn.earlierTurns === 1 &&
+                    b.turn.hasAllOrigMarkers
+                }
+              } finally {
+                await env.cleanup('h1b-head')
+              }
+            }
+
+            // Part 3 on new build: restore pristine dirA, remove B offline -> refuses TWICE with no other login
+            mirrorDirPreserveJunctions(snapA, dirA)
+            removeAccountOffline(path.join(dirA, 'userData'), 'fake-acct-b')
+
+            let headC
+            {
+              const env = new CaseEnv('h1c-rmB', dirA)
+              try {
+                await env.attachServersOnly()
+                const attempts = []
+                for (let attempt = 1; attempt <= 2; attempt++) {
+                  const infBefore = env.codexInferences().length
+                  const l = await env.launch(`head-rmB-${attempt}`)
+                  await sleep(3500)
+                  const btn = env.page.locator('[data-terminal-sleeping-pane] button:visible').first()
+                  if (await btn.isVisible().catch(() => false)) {
+                    await btn.click({ force: true }).catch(() => {})
+                    await sleep(2500)
+                  } else {
+                    const tab = env.page.locator('[data-tab-id]:visible').first()
+                    if (await tab.isVisible().catch(() => false)) {
+                      await tab.click({ position: { x: 34, y: 13 }, force: true, timeout: 2000 }).catch(() => {})
+                      await sleep(2500)
+                    }
+                  }
+                  if (attempt === 1) await env.snap('h1-head-rmB-1.png')
+                  const procs = env.listCodexProcs()
+                  const infAfter = env.codexInferences().length
+                  const notices = await env.readNotices()
+                  const joined = JSON.stringify(notices)
+                  const refused = /temporarily unavailable|credentials|cannot|can.t|failed/i.test(joined)
+                  const stop = await env.stopGraceful()
+                  const saved = env.inspectOrcaRecords()
+                  attempts.push({
+                    attempt,
+                    launchInfo: l,
+                    codexProcs: procs,
+                    newInferences: infAfter - infBefore,
+                    notices,
+                    refused,
+                    noOtherLoginUsed: procs.length === 0 && infAfter === infBefore,
+                    retained: JSON.stringify(saved).includes(seedA.convId) && JSON.stringify(saved).includes('fake-acct-b'),
+                    stop,
+                    saved
+                  })
+                }
+                headC = {
+                  convId: seedA.convId,
+                  attempts,
+                  sink: env.checkSinkClean(),
+                  pass: attempts.length === 2 && attempts.every((a) => a.refused && a.noOtherLoginUsed && a.retained)
+                }
+              } finally {
+                await env.cleanup('h1c-rmB')
+              }
+            }
+
+            const ok =
+              seedA.initialA.account === 'A' &&
+              seedA.afterRestartB.account === 'B' &&
+              baseOldBehavior.reproducedOldBug &&
+              seedB.initialSys.account === 'System' &&
+              headA.pass &&
+              headB.pass &&
+              headC.pass
+            return { case: 'h1', seedA, baseOldBehavior, seedB, headA, headB, headC, pass: ok }
+          }
+
+          // H2: Six old wrong records on three accounts, one start + second start
+          async function runH2() {
+            if (!PREV_ORCA_BIN) throw new Error('PREV_ORCA_BIN required for H2')
+            const runsRoot = path.join(QA_ROOT, 'runs')
+            fs.mkdirSync(runsRoot, { recursive: true })
+            const dir = path.join(runsRoot, 'h2-six')
+            if (fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true })
+
+            let seedPanes = []
+            let seedRecords
+            {
+              const env = new CaseEnv('h2-seed', dir)
+              try {
+                await env.prepare(['--initial-account', 'fake-acct-a'])
+                await env.launch('prev-seed', PREV_ORCA_BIN)
+                await env.addRepo()
+                for (let i = 0; i < 6; i++) {
+                  if (i > 0) {
+                    await env.selectAccountAPI(i < 4 ? 'fake-acct-a' : 'fake-acct-b')
+                    await env.clickKeepOld(3500).catch(() => {})
+                  }
+                  const m1 = `H2_P${i}_T1_${crypto.randomBytes(2).toString('hex')}`
+                  const p = await env.launchCodexPane(m1, `H2 seed ${i}`)
+                  const targetId = i < 2 ? 'fake-acct-b' : i < 4 ? 'fake-acct-c' : 'fake-acct-a'
+                  const targetTag = i < 2 ? 'B' : i < 4 ? 'C' : 'A'
+                  const oldIds = (await env.ptys()).map((x) => x.id)
+                  await env.selectAccountAPI(targetId)
+                  await env.clickRestart(false)
+                  const [next] = await env.waitChangedPtys(oldIds, 1)
+                  if (next.paneKey !== p.paneKey) throw new Error(`unexpected restart target for pane ${i}`)
+                  const m2 = `H2_P${i}_T2_${crypto.randomBytes(2).toString('hex')}`
+                  const t2 = await env.doTurn(next.id, next.paneKey, m2, [m1], `H2 seed move ${i}`)
+                  if (p.turn.account !== (i < 4 ? 'A' : 'B') || t2.account !== targetTag || !t2.hasAllOrigMarkers) {
+                    throw new Error(`seed mismatch on pane ${i}: init=${p.turn.account} moved=${t2.account}`)
+                  }
+                  seedPanes.push({
+                    idx: i,
+                    paneKey: p.paneKey,
+                    convId: p.convId || t2.convId,
+                    expectedAccount: targetTag,
+                    expectedHomeSub: targetId,
+                    m1,
+                    m2
+                  })
+                }
+                const st = await env.stopGraceful()
+                if (!st.graceful) throw new Error('h2 seed quit not graceful')
+                seedRecords = env.inspectOrcaRecords()
+              } finally {
+                await env.cleanup('h2-seed')
+              }
+            }
+
+            const boots = []
+            {
+              const env = new CaseEnv('h2-head', dir)
+              try {
+                await env.attachServersOnly()
+                for (let b = 0; b < 2; b++) {
+                  const startAt = Date.now()
+                  const l = await env.launch(`head-boot${b}`)
+                  const readyMs = Date.now() - startAt
+                  await env.page.setViewportSize({ width: 1900, height: 920 })
+                  await sleep(800)
+                  await env.dismissPopups()
+                  const tabs = seedPanes.map((p) => env.page.locator(`[data-tab-id="${p.paneKey.split(':')[0]}"]`).first())
+                  for (const tab of tabs) await tab.waitFor({ state: 'visible', timeout: 30_000 })
+                  for (let round = 0; round < 5; round++) {
+                    const existing = await env.ptys()
+                    const missing = seedPanes
+                      .map((p, i) => (existing.some((x) => x.paneKey === p.paneKey) ? -1 : i))
+                      .filter((i) => i >= 0)
+                    log(`h2 boot${b} round${round} waiting=${JSON.stringify(missing)}`)
+                    if (!missing.length) break
+                    for (const i of missing) {
+                      await env.dismissPopups()
+                      if (round > 0) await tabs[(i + 1) % 6].click({ position: { x: 34, y: 13 }, force: true, timeout: 4000 }).catch(() => {})
+                      await env.dismissPopups()
+                      await tabs[i].click({ position: { x: 34, y: 13 }, force: true, timeout: 8000 }).catch(() => {})
+                      await sleep(800)
+                    }
+                    await sleep(1200)
+                  }
+                  const ps = await env.waitChangedPtys([], 6, 45_000)
+                  for (const p of seedPanes) {
+                    const x = ps.find((t) => t.paneKey === p.paneKey)
+                    if (!x) throw new Error(`h2 boot${b}: missing PTY ${p.paneKey}`)
+                    await env.acceptHooksReviewIfShown(x.id, 6000)
+                    const r = await env.waitScreen(x.id, /for shortcuts|Ask Codex|Worked for/i, 35_000)
+                    if (!r.matched) throw new Error(`h2 boot${b}: no prompt on ${p.paneKey}`)
+                  }
+                  const usableMs = Date.now() - env.launchedAt
+                  const rows = []
+                  for (let i = 0; i < 6; i++) {
+                    const p = seedPanes[i]
+                    const x = ps.find((t) => t.paneKey === p.paneKey)
+                    await env.dismissPopups()
+                    await tabs[i].click({ position: { x: 34, y: 13 }, force: true, timeout: 4000 }).catch(() => {})
+                    await sleep(400)
+                    const m = `H2_P${i}_T${3 + b}_${crypto.randomBytes(2).toString('hex')}`
+                    const expectedMarkers = [p.m1, p.m2, ...(b === 1 ? [p.m3] : [])]
+                    const t = await env.doTurn(x.id, p.paneKey, m, expectedMarkers, `H2 b${b} p${i}`)
+                    if (b === 0) p.m3 = m
+                    rows.push({
+                      idx: i,
+                      origConvId: p.convId,
+                      expectedAccount: p.expectedAccount,
+                      ...t,
+                      pass:
+                        t.account === p.expectedAccount &&
+                        String(t.codexHome || '').includes(p.expectedHomeSub) &&
+                        t.convId === p.convId &&
+                        t.earlierTurns === 2 + b &&
+                        t.hasAllOrigMarkers
+                    })
+                  }
+                  if (b === 1) await env.snap('h2-boot2.png')
+                  const st = await env.stopGraceful()
+                  if (!st.graceful) throw new Error(`h2 boot${b} quit not graceful`)
+                  boots.push({ boot: b, launchInfo: l, readyMs, usableMs, rows, stop: st, records: env.inspectOrcaRecords() })
+                }
+                const ok = boots.length === 2 && boots.every((bt) => bt.rows.length === 6 && bt.rows.every((r) => r.pass))
+                return { case: 'h2', seedPanes, seedRecords, boots, sink: env.checkSinkClean(), pass: ok }
+              } finally {
+                await env.cleanup('h2-head')
+              }
+            }
+          }
+
+          // H3: Account file unreadable at start -> shows message; then readable -> another tab and back opens on B
+          async function runH3() {
+            const runsRoot = path.join(QA_ROOT, 'runs')
+            const stateFile = path.join(runsRoot, 'h1-state.json')
+            if (!fs.existsSync(stateFile)) throw new Error('H3 requires H1 to have seeded h1a-snap first')
+            const { seedA, dirA, snapA } = JSON.parse(fs.readFileSync(stateFile, 'utf8'))
+
+            mirrorDirPreserveJunctions(snapA, dirA)
+            const env = new CaseEnv('h3-tabs', dirA)
+            const homeB = path.join(env.userData, 'codex-accounts', 'fake-acct-b', 'home')
+            const linkPath = path.join(homeB, 'sessions')
+            const savedLink = path.join(homeB, 'sessions.saved')
+            if (!fs.lstatSync(linkPath).isSymbolicLink()) throw new Error('H3 expected shared sessions junction')
+
+            const relFiles = fs
+              .readdirSync(linkPath, { recursive: true })
+              .filter((x) => String(x).toLowerCase().endsWith(`${seedA.convId}.jsonl`))
+            if (relFiles.length !== 1) throw new Error(`H3 expected 1 B rollout, found ${relFiles.length}`)
+            const relFile = String(relFiles[0])
+            const blockedFile = path.join(linkPath, relFile)
+            const blockedDir = path.dirname(blockedFile)
+
+            setSharingOffline(env.userData, false)
+            fs.renameSync(linkPath, savedLink)
+            fs.mkdirSync(blockedDir, { recursive: true })
+            fs.writeFileSync(blockedFile, 'placeholder\n')
+
+            const restoreFs = () => {
+              try { execFileSync('icacls', [blockedDir, '/remove:d', '*S-1-1-0'], { stdio: 'ignore' }) } catch {}
+              try { execFileSync('icacls', [blockedFile, '/remove:d', '*S-1-1-0'], { stdio: 'ignore' }) } catch {}
+              try { execFileSync('icacls', [blockedFile, '/grant', '*S-1-1-0:(F)'], { stdio: 'ignore' }) } catch {}
+              try {
+                if (fs.existsSync(savedLink)) {
+                  if (fs.existsSync(linkPath)) fs.renameSync(linkPath, `${linkPath}.blocked.${Date.now()}`)
+                  fs.renameSync(savedLink, linkPath)
+                }
+              } catch {}
+            }
+
+            try {
+              await env.attachServersOnly()
+              const beforeInf = env.codexInferences().length
+              const stages = []
+              let refused = false
+              let notices = null
+              let recordsDuringDeny = null
+
+              const recordStage = async (stage) => {
+                await sleep(3500)
+                const tabs = await env.page
+                  .locator('[data-tab-id]:visible')
+                  .evaluateAll((ns) => ns.map((n) => [n.dataset.tabId, n.dataset.active]))
+                  .catch(() => [])
+                const ptys = (await env.ptys()).map((p) => [p.id, p.paneKey])
+                const procs = env.listCodexProcs().map((p) => [p.pid, p.resumeId])
+                const n = await env.readNotices()
+                stages.push({ stage, tabs, ptys, procs, notices: n })
+                log(`H3 stage=${stage} ptys=${ptys.length} procs=${procs.length}`)
+                return ptys.some((p) => p[1] === seedA.paneKey) && procs.some((p) => p[1] === seedA.convId)
+              }
+
+              try {
+                execFileSync('icacls', [blockedFile, '/inheritance:r', '/deny', '*S-1-1-0:(F)'], { stdio: 'ignore' })
+                execFileSync('icacls', [blockedDir, '/deny', '*S-1-1-0:(OI)(CI)(F)'], { stdio: 'ignore' })
+                // Verify shared copy stays readable while private B file throws EACCES/EPERM
+                fs.accessSync(path.join(savedLink, relFile), fs.constants.R_OK)
+                let deniedErr = null
+                try {
+                  fs.lstatSync(blockedFile)
+                } catch (e) {
+                  deniedErr = e.code
+                }
+                if (deniedErr !== 'EACCES' && deniedErr !== 'EPERM') {
+                  throw new Error(`Expected EACCES/EPERM on blockedFile, got ${deniedErr}`)
+                }
+                log(`H3 verified private deny=${deniedErr} while shared copy readable`)
+
+                await env.launch('no-access')
+                await sleep(4500)
+                await env.dismissPopups()
+                notices = await env.readNotices()
+                await env.snap('h3-denied.png')
+                const procsAtDeny = env.listCodexProcs()
+                const infAtDeny = env.codexInferences().length
+                refused =
+                  /credentials|temporarily unavailable/i.test(JSON.stringify(notices)) &&
+                  procsAtDeny.length === 0 &&
+                  infAtDeny === beforeInf
+                recordsDuringDeny = env.inspectOrcaRecords()
+              } finally {
+                restoreFs()
+              }
+
+              const tabSel = env.page.locator(`[data-tab-id="${seedA.paneKey.split(':')[0]}"]`).first()
+              let live = await recordStage('restored')
+              if (!live) {
+                await env.page.keyboard.press('Control+t')
+                await recordStage('other-tab')
+                await tabSel.click({ position: { x: 34, y: 13 }, force: true, timeout: 4000 })
+                live = await recordStage('back-to-tab')
+                if (!live) {
+                  await sleep(5000)
+                  live = await recordStage('back-wait')
+                }
+              }
+              const lastStage = stages.at(-1)
+              const p = lastStage.ptys.find((x) => x[1] === seedA.paneKey) ?? lastStage.ptys.at(-1)
+              const result = live && p ? await env.doTurn(p[0], p[1], `H3_TAB_${crypto.randomBytes(2).toString('hex')}`, [seedA.m1, seedA.m2], 'H3 after tab switch') : null
+              if (result) await env.snap('h3-recovered.png')
+              const stop = await env.stopGraceful()
+              const recordsAfter = env.inspectOrcaRecords()
+              const ok =
+                refused &&
+                Boolean(result) &&
+                result.account === 'B' &&
+                String(result.codexHome || '').includes('fake-acct-b') &&
+                result.convId === seedA.convId &&
+                result.earlierTurns === 2 &&
+                result.hasAllOrigMarkers
+              return {
+                case: 'h3',
+                convId: seedA.convId,
+                refused,
+                notices,
+                recordsDuringDeny,
+                stages,
+                result,
+                stop,
+                recordsAfter,
+                sink: env.checkSinkClean(),
+                pass: ok
+              }
+            } finally {
+              restoreFs()
+              await env.cleanup('h3-tabs')
+            }
+          }
+
+          const RUNNERS = {
+            c1: runC1,
+            c2: runC2,
+            c3: runC3,
+            c4: runC4,
+            c5: runC5,
+            c6: runC6,
+            c7: runC7,
+            c8: runC8,
+            c9: runC9,
+            c10: runC10,
+            usage: runUsage,
+            h1: runH1,
+            h2: runH2,
+            h3: runH3
+          }
+
+          async function main() {
+            const keys = casesFilter && casesFilter.length ? casesFilter : ['c1']
+            const results = {}
+            for (const k of keys) {
+              const fn = RUNNERS[k]
+              if (!fn) {
+                log(`Unknown case ${k}`)
+                continue
+              }
+              try {
+                const r = await fn()
+                results[k] = r
+                console.log('Check', k, r.pass ? 'passed' : 'failed')
+                log(`[RESULT ${k}] pass=${r.pass}`)
+              } catch (err) {
+                results[k] = { case: k, pass: false, error: err?.stack || String(err) }
+                console.log('Check', k, 'incomplete')
+                log(`[ERROR ${k}] ${err?.stack || err}`)
+              }
+              const outJson = path.join(OUT_DIR, `results-${keys.join('-')}.json`)
+          END_FIXTURE
+      - name: Prepare terminal fixture
+        shell: bash
+        run: |
+          cat >> drive.mjs <<'END_FIXTURE'
+              fs.writeFileSync(outJson, JSON.stringify(results, null, 2))
+            }
+            const passed = Object.values(results).filter((r) => r.pass).length
+            log(`=== SUMMARY: ${passed}/${Object.keys(results).length} passed ===`)
+          }
+
+          main()
+            .then(() => process.exit(0))
+            .catch((err) => {
+              console.error(err)
+              process.exitCode = 1
+            })
+          END_FIXTURE
+      - name: Compile stand-in and configure firewall
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $csc = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+          & $csc /nologo /optimize /out:agy-stub.exe agy-stub.cs
+          if ($LASTEXITCODE -ne 0) { throw 'csc compile failed' }
+          $agyVer = (& .\agy-stub.exe --version).Trim()
+          if ($agyVer -ne '1.5.30') { throw "unexpected stub version: $agyVer" }
+          $agyExe = (Resolve-Path 'agy-stub.exe').Path
+          Add-Content -Path $env:GITHUB_ENV -Value "AGY_STUB_EXE=$agyExe"
+
+          Set-NetFirewallProfile -Profile Domain,Public,Private -Enabled True
+          Copy-Item -LiteralPath 'C:\Windows\System32\curl.exe' -Destination 'probe-curl.exe' -Force
+          $probeExe = (Resolve-Path 'probe-curl.exe').Path
+
+          $exes = New-Object System.Collections.Generic.List[string]
+          $exes.Add($probeExe)
+          $exes.Add($agyExe)
+          foreach ($dir in @('pkg', 'previous', 'node_modules\@openai')) {
+            if (Test-Path $dir) {
+              Get-ChildItem -Path $dir -Recurse -Filter '*.exe' | ForEach-Object { $exes.Add($_.FullName) }
+            }
+          }
+          $ipv4Blocked = @('0.0.0.0-126.255.255.255', '128.0.0.0-255.255.255.255')
+          $ipv6Blocked = '::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff'
+          $idx = 0
+          foreach ($exePath in ($exes | Select-Object -Unique)) {
+            $idx++
+            New-NetFirewallRule -DisplayName "CheckBlock4-$idx" -Group 'CheckBlock' -Direction Outbound -Action Block -Profile Any -Enabled True -Program $exePath -RemoteAddress $ipv4Blocked | Out-Null
+            New-NetFirewallRule -DisplayName "CheckBlock6-$idx" -Group 'CheckBlock' -Direction Outbound -Action Block -Profile Any -Enabled True -Program $exePath -RemoteAddress $ipv6Blocked | Out-Null
+          }
+
+          & C:\Windows\System32\curl.exe --noproxy '*' -ksI --connect-timeout 6 https://1.1.1.1 | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "unblocked probe failed ($LASTEXITCODE)" }
+          & $probeExe --noproxy '*' -ksI --connect-timeout 5 https://1.1.1.1 2>&1 | Out-Null
+          $blockedRc = $LASTEXITCODE
+          if ($blockedRc -eq 0) { throw 'firewall did not block probe-curl.exe' }
+          @(
+            "firewall_rules_exes=$idx"
+            "unblocked_probe=ok"
+            "blocked_probe_rc=$blockedRc"
+          ) | Set-Content -Path evidence\network.txt
+          $exes | Select-Object -Unique | ForEach-Object { Add-Content -Path evidence\network.txt -Value "blocked_exe=$(Split-Path -Leaf $_)" }
+      - name: Run terminal checks
+        shell: pwsh
+        env:
+          GROUP: ${{ matrix.group }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $qaRoot = 'C:\t\w'
+          New-Item -ItemType Directory -Force -Path $qaRoot | Out-Null
+          $env:WORKTREE = (Get-Location).Path
+          $env:HARNESS_DIR = (Get-Location).Path
+          $env:QA_ROOT = $qaRoot
+          $env:OUT_DIR = (Resolve-Path 'evidence').Path
+          $env:CDP_PORT = '9400'
+          $env:MOCK_PORT = '9401'
+          $env:SINK_PORT = '9402'
+          $env:ORCA_BACKGROUND_LAUNCH = '1'
+          foreach ($c in ($env:GROUP -split '\s+' | Where-Object { $_ })) {
+            & .\probe-curl.exe --noproxy '*' -ksI --connect-timeout 4 https://1.1.1.1 2>&1 | Out-Null
+            if ($LASTEXITCODE -eq 0) { throw "firewall dropped before $c" }
+            Add-Content -Path evidence\network.txt -Value "loopback_only_verified_before=$c"
+            & node drive.mjs --cases $c
+            Start-Sleep -Seconds 2
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: terminal-${{ strategy.job-index }}
+          path: |
+            evidence/version.txt
+            evidence/previous.txt
+            evidence/checksum.txt
+            evidence/network.txt
+            evidence/results-*.json
+            evidence/driver.log
+            evidence/*-server.jsonl
+            evidence/*-sink.log
+            evidence/*.png
+          retention-days: 1
