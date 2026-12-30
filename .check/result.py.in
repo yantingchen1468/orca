@@ -22,6 +22,13 @@ if m.get('tel'):
 safe['posts']=[str(a.get('account','?'))+str(a.get('status','?'))+'/'+a['tag'] for a in rows('server.jsonl') if a.get('method')=='POST' and re.fullmatch('[a-z0-9_]{1,24}',a.get('tag') or '')]
 if not safe['passed']:
  e=r.get('error','')+' '+(d/'events').read_text(errors='ignore')[-3000:]
+ safe['uiTimes']=re.findall(r'\b[0-9]{1,2}:[0-9]{2}\b',str(m.get('uiX',{}).get('bannerLines',[])))[:10]
+ safe['expected']=[m.get('resetA'),m.get('resetB')]
+ safe['reasons']=[x.get('reason') for x in m.get('tel',{}).get('attempts',[]) if re.fullmatch('[a-z_-]{1,40}',x.get('reason') or '')]
+ allowed=set('missing not caller caller_not_found from must required unknown subject sender recipient session handle invalid_argument id party to any message user account no orchestration send rpc failed invalid arguments sign in available is model context cannot failed open too long name or value configuration error permission denied access invalid_request request connection refused limited workspace agent chat launch provider unsupported command could find file directory installed version help choose project waiting usage limit type delivery requires specify evidence for task calls identity code true false key api read environment variable set path sandbox profile login setup app server config transport path binary stream port bad data load terminal target registered reference prefix valid with error codes status reason ended unexpectedly mailbox operation active seen handle username kernel disabled blocked incomplete authenticated owner client code invalid_params permission_denied missing_argument unknown_handle not_found forbidden unavailable incomplete input invalid_caller mode does exist process stale supplied canonical unsupported caller display messages session_id handle accessible unavailable transport invalid_request trust trusted installation initialize executable select sidebar main permission session_not_found sender_not_found recipient_not_found'.split())
+ def words(text):return [w for w in re.findall('[a-z_]+',text.lower()) if w in allowed][:50]
+ safe['rpc']=words(r.get('error',''))
+ if (d/'diagnostic').exists():safe['ui']=words((d/'diagnostic').read_text()[-1800:])
  safe['exit']=int(sys.argv[2])
  safe['files']=[x for x in ['home','userData','server.jsonl','sink.log','app-1.log','trace.jsonl','result.json','forced'] if (d/x).exists()]
  if (d/'app-exit').exists():safe['appExit']=int((d/'app-exit').read_text())

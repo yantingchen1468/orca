@@ -5,6 +5,7 @@ git checkout --quiet --detach "$ref"
 test "$(git rev-parse HEAD)" = "$ref"
 git diff --quiet
 printf '%s\n' "$ref" >>"$h/proof/builds"
+export VITE_EXPOSE_STORE=true
 export __P71___BACKGROUND_LAUNCH=1
 export __P71___BUILD_IDENTITY=stable
 export __P71_____P41___WRITE_KEY="$(uuidgen)"

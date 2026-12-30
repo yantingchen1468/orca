@@ -196,6 +196,9 @@ function makeFake__P12__Jwt(email, sub, provId) {
 
 const __P10__ConfigToml = `model = "__P80__"
 model_provider = "mock"
+cli_auth_credentials_store = "file"
+mcp_oauth_credentials_store = "file"
+check_for_update_on_startup = false
 __P50___base_url = "http://127.0.0.1:${mockPort}/backend-api"
 approval_policy = "never"
 sandbox_mode = "danger-full-access"
@@ -206,7 +209,7 @@ apps = false
 [model_providers.mock]
 name = "Mock"
 base_url = "http://127.0.0.1:${mockPort}/v1"
-env_key = "MOCK___P31___KEY"
+
 wire_api = "responses"
 supports_websockets = false
 env_http_headers = { "x-qa-__P10__-home" = "__P11___HOME" }

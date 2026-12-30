@@ -32,7 +32,10 @@ case "$name" in
  case10-chain) set -- "$@" --accounts 6;;
  case10-person|case10-asleep) set -- "$@" --auto-switch-off;;
 esac
-node "$h/prepare-run.mjs" "$d" 9667 "$h/tools/node_modules/.bin/__P10__" "$h/tools/node_modules/.bin/__P00__" "$PWD" "$@"
+native=$(find "$h/tools/node_modules" -type f -name __P10__ -path '*/vendor/*' |head -1)
+node "$h/prepare-run.mjs" "$d" 9667 "${native:-$h/tools/node_modules/.bin/__P10__}" "$h/tools/node_modules/.bin/__P00__" "$PWD" "$@"
+mkdir -p "$HOME/.__P10__"
+cp "$d/home/.__P10__/config.toml" "$HOME/.__P10__/config.toml"
 node "$h/limit-server.mjs" 9667 "$d/limit.flag" "$d/server.jsonl" "$d/telemetry.jsonl" "$d/usage-control.json" "$(command -v node)" &
 server=$!
 node "$h/sink-proxy.mjs" 9668 "$d/sink.log" 9667 "$d/tmp" --telemetry-relay &

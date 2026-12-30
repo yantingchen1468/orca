@@ -10,5 +10,6 @@ for c in "$@";do
  rc=0
  bash "$h/case.sh" "$d" "$c" "$agent" >"$d/events" 2>&1 || rc=$?
  python3 "$h/result.py" "$d" "$rc" >>"$h/proof/$lane.jsonl"
- if [[ "$c" = case9 && $rc != 0 && ! -f "$d/result.json" ]];then exit 2;fi
+ if [[ "$c" = case9 && $rc != 0 && ! -f "$d/result.json"  ]];then exit 2;fi
+ if [[ "$c" = case9 && $rc != 0 ]] && ! grep -q '"event":"input"' "$d/server.jsonl";then exit 4;fi
 done

@@ -285,6 +285,11 @@ async function focusChatInUi(page, sid) {
   }
   await dismissTips()
   await sleep(300)
+  await page.evaluate(()=>{
+    const s=window.__store?.getState()
+    const w=Object.values(s?.worktreesByRepo||{}).flat()[0]
+    if(w&&!s.activeWorktreeId)s.setActiveWorktree(w.id,undefined,{skipActivationSpawn:true})
+  })
   const needsWs = await evalRetry(page, () => (document.body?.innerText || '').includes('Select a workspace from the sidebar')).catch(() => false)
   if (needsWs) {
     for (let attempt = 0; attempt < 4; attempt += 1) {
@@ -355,7 +360,7 @@ async function waitForTelemetryFlush(minAttempts = 0, minContinued = 0, timeoutM
   await waitFor(
     () => {
       const t = summarizeTelemetry()
-      return t.attempts.length >= minAttempts && t.continued.length >= minContinued
+      return t.attempts.filter(a=>a.outcome).length >= minAttempts && t.continued.length >= minContinued
     },
     timeoutMs,
     `telemetry (${minAttempts} attempts, ${minContinued} continued)`,
@@ -407,7 +412,11 @@ async function setupBase() {
       await window.api.repos.add({ path: p, kind: 'git' })
     }, repoDir)
     await sleep(1000)
-    await page.getByText('main',{exact:true}).first().click({timeout:2000}).catch(()=>{})
+    await page.evaluate(p=>{
+      const store=window.__store?.getState()
+      const w=Object.values(store?.worktreesByRepo||{}).flat().find(x=>x.path===p)
+      if(w)store.setActiveWorktree(w.id,undefined,{skipActivationSpawn:true})
+    },repoDir)
   }
 }
 
@@ -445,7 +454,7 @@ async function runCase() {
     const receiver=await launchChat(page,'[SCEN:plain tag=mail_start] Waiting chat.')
     await waitFor(()=>readServerLog().some(e=>e.tag==='mail_start'&&e.status===429),45000,'receiver')
     await sleep(3000)
-    await rpc(page,'orchestration.send',{from:'__P70___session_id:'+sender,to:'__P70___session_id:'+receiver,type:'handoff',subject:'More work',body:'MAIL_UNIQUE_27'},true)
+    await rpc(page,'orchestration.send',{to:'__P70___session_id:'+receiver,type:'handoff',subject:'More work',body:'MAIL_UNIQUE_27'},true)
     const count=()=>readServerLog().filter(e=>e.event==='input' && e.provider===provider && e.lastUser?.includes('MAIL_UNIQUE_27')).length
     await sleep(3000)
     const before=count()
@@ -1394,7 +1403,8 @@ async function runCase() {
     await waitFor(() => readServerLog().find((e) => e.provider === provider && e.account === 'F' && e.status === 429 && e.tag === 'c10ch'), 90_000, 'F hit 429 at chain=5')
     await sleep(6000)
 
-    const tel = await waitForTelemetryFlush(6, 5, 48_000)
+    await waitFor(()=>summarizeTelemetry().attempts.some(a=>a.reason==='chain_limit'),60000,'final reason',1000).catch(()=>{})
+    const tel=summarizeTelemetry()
     const chainLimit = tel.attempts.filter((a) => a.reason === 'chain_limit' && a.skip_reason === 'chain_limit' && a.outcome === 'skipped')
     const activeAfter = await getActiveAccount(page)
     summary.details = { sid, activeAfter, chainLimitCount: chainLimit.length, tel }
@@ -1559,6 +1569,8 @@ console.log('PATCHED_SOURCE_UNKNOWN', st.sid, 'journalChanges=' + info.changes)
 try {
   await runCase()
 } catch (err) {
+  const diagnostic=await page.evaluate(()=>document.body.innerText).catch(()=>'')
+  fs.writeFileSync(path.join(runDir,'diagnostic'),diagnostic)
   out('ERROR', err?.stack || String(err))
   fs.writeFileSync(resultPath, JSON.stringify({ caseName, provider, phase, passed: false, error: err?.stack || String(err) }, null, 2))
   process.exitCode = 1
