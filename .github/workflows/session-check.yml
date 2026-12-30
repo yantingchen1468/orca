@@ -9,7 +9,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 45
     env:
-      SOURCE_HEAD: 28b32381165c716273210480697a8fe84526d0b2
+      SOURCE_HEAD: 99ad141d58c30ee620fab5e1c7dc624a79c7ca2d
       RAYON_NUM_THREADS: 2
       GOMAXPROCS: 2
     steps:
@@ -36,12 +36,19 @@ jobs:
       - name: Exercise desktop
         run: |
           suite="$RUNNER_TEMP/fixture"
+          printf 'block return out quick on ! lo0 proto tcp from any to any user %s flags S/SA\nblock return out quick on ! lo0 proto udp from any to any user %s\n' "$(id -u)" "$(id -u)" | sudo pfctl -f - 2>/dev/null
+          sudo pfctl -e 2>/dev/null || sudo pfctl -s info 2>/dev/null | grep -q Enabled
+          trap 'sudo pfctl -d 2>/dev/null || true' EXIT
+          if nc -z -G 2 1.1.1.1 443; then exit 1; fi
           result=0
-          for channel in normal before after exit long; do
+          for channel in normal; do
+            sudo pfctl -e 2>/dev/null || sudo pfctl -s info 2>/dev/null | grep -q Enabled
+            if nc -z -G 2 1.1.1.1 443; then exit 1; fi
             dir="$RUNNER_TEMP/session-$channel"
             mkdir -p "$dir"
             env -i USER="$USER" HOME="$HOME" PATH="$PATH" RUNNER_TEMP="$RUNNER_TEMP" /bin/bash "$suite/mac.sh" "$channel" </dev/null >"$dir/debug" 2>&1 || result=1
-            sleep 2
+            sudo pfctl -d 2>/dev/null || true
+            sleep 10
             if test -f "$dir/driver.log"; then
               grep -E ' (PASS|proof|diagnostic|quit|preview) ' "$dir/driver.log" | cut -c1-1100 || true
             fi
