@@ -286,6 +286,27 @@ export class AutomaticSwitchContinuationTracker {
 
   has = (key: string) => this.pending.has(key)
 
+  private take(key: string) {
+    const meta = this.pending.get(key)
+    this.pending.delete(key)
+    return meta && this.now() < meta.resetAt ? meta : undefined
+  }
+
+  takeStartReport(key: string, commandsRunning: boolean) {
+    const meta = this.take(key)
+    if (!meta) {
+      return
+    }
+    let reported = false
+    return (result: AutomaticAccountSwitchContinuedResult) => {
+      if (reported) {
+        return
+      }
+      reported = true
+      this.report(meta, result, commandsRunning)
+    }
+  }
+
   emit(
     key: string,
     result: AutomaticAccountSwitchContinuedResult | 'waiting',
@@ -294,14 +315,17 @@ export class AutomaticSwitchContinuationTracker {
     if (result === 'waiting') {
       return
     }
-    const meta = this.pending.get(key)
-    if (!meta) {
-      return
+    const meta = this.take(key)
+    if (meta) {
+      this.report(meta, result, commandsRunning)
     }
-    this.pending.delete(key)
-    if (this.now() >= meta.resetAt) {
-      return
-    }
+  }
+
+  private report(
+    meta: PendingContinuation,
+    result: AutomaticAccountSwitchContinuedResult,
+    commandsRunning?: boolean
+  ) {
     const includeRecover = result === 'turn_started' || result === 'turn_completed'
     trackAutomaticAccountSwitchContinued({
       provider: meta.provider,
@@ -311,6 +335,7 @@ export class AutomaticSwitchContinuationTracker {
       ...(meta.onwardCause && { onwardCause: meta.onwardCause }),
       result,
       ...(result === 'failed_other' && { reason: 'continue_failed' }),
+      ...(result === 'start_unconfirmed' && { reason: 'start_unconfirmed' }),
       ...(result === 'not_continued' && { reason: 'person_or_newer_work' }),
       ...(includeRecover ? { recoverMs: this.now() - meta.turnEndedAt } : {})
     })
