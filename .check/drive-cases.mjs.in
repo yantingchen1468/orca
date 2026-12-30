@@ -1,0 +1,1569 @@
+#!/usr/bin/env node
+
+import crypto from 'node:crypto'
+import fs from 'node:fs'
+import { createRequire } from 'node:module'
+import path from 'node:path'
+
+function parseArgs(argv) {
+  const out = {}
+  for (let i = 0; i < argv.length; i += 1) {
+    const k = argv[i]
+    if (k.startsWith('--')) {
+      const name = k.slice(2)
+      const val = argv[i + 1]
+      if (val === undefined || val.startsWith('--')) out[name] = true
+      else {
+        out[name] = val
+        i += 1
+      }
+    }
+  }
+  return out
+}
+
+const args = parseArgs(process.argv.slice(2))
+const pwRoot = args['pw-root']
+const runDir = args['run-dir']
+const cdpPort = Number(args['cdp-port'])
+const caseName = String(args.case || '')
+const phase = Number(args.phase || 1)
+const provider = String(args.provider || '__P00__') // __P00__ | __P10__
+
+const require = createRequire(import.meta.url)
+const { chromium } = require(path.join(pwRoot, 'node_modules', 'playwright-core'))
+const { DatabaseSync } = require('node:sqlite')
+
+const repoDir = path.join(runDir, 'repo')
+const userData = path.join(runDir, 'userData')
+const flagPath = path.join(runDir, 'limit.flag')
+const usageControlPath = path.join(runDir, 'usage-control.json')
+const serverLogPath = path.join(runDir, 'server.jsonl')
+const telemetryLogPath = path.join(runDir, 'telemetry.jsonl')
+const tracePath = path.join(runDir, 'trace.jsonl')
+const resultPath = path.join(runDir, 'result.json')
+
+const ACCT =
+  provider === '__P10__'
+    ? { A: 'fake-acct-a', B: 'fake-acct-b', C: 'fake-acct-c' }
+    : { A: 'qa-__P00__-a', B: 'qa-__P00__-b', C: 'qa-__P00__-c' }
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+function out(key, val) {
+  const line = JSON.stringify({ phase, t: Date.now(), key, val })
+  fs.appendFileSync(tracePath, `${line}\n`)
+  console.log(`[${caseName}/${provider}] ${key}: ${JSON.stringify(val)?.slice(0, 360)}`)
+}
+
+function setLimitFlag(val) {
+  if (!val) {
+    if (fs.existsSync(flagPath)) fs.unlinkSync(flagPath)
+  } else {
+    fs.writeFileSync(flagPath, `${val}\n`)
+  }
+}
+
+function setUsageControl(obj) {
+  if (!obj) {
+    if (fs.existsSync(usageControlPath)) fs.unlinkSync(usageControlPath)
+  } else {
+    fs.writeFileSync(usageControlPath, JSON.stringify(obj, null, 2))
+  }
+}
+
+function readJsonl(filePath) {
+  if (!fs.existsSync(filePath)) return []
+  return fs
+    .readFileSync(filePath, 'utf8')
+    .split('\n')
+    .filter(Boolean)
+    .map((l) => {
+      try {
+        return JSON.parse(l)
+      } catch {
+        return { raw: l }
+      }
+    })
+}
+
+const readServerLog = () => readJsonl(serverLogPath)
+const readTelemetryLog = () => readJsonl(telemetryLogPath)
+
+async function waitFor(fn, timeoutMs = 45_000, desc = 'condition', intervalMs = 300) {
+  const deadline = Date.now() + timeoutMs
+  let lastErr = null
+  while (Date.now() < deadline) {
+    try {
+      const res = await fn()
+      if (res) return res
+    } catch (e) {
+      lastErr = e
+    }
+    await sleep(intervalMs)
+  }
+  throw new Error(`Timed out waiting for ${desc}${lastErr ? ` (lastErr: ${lastErr.message})` : ''}`)
+}
+
+function queryDb(dbPath, sql, params = []) {
+  if (!fs.existsSync(dbPath)) return []
+  let db
+  try {
+    db = new DatabaseSync(dbPath, { open: true, readOnly: true })
+    return db.prepare(sql).all(...params)
+  } catch {
+    return []
+  } finally {
+    try {
+      db?.close()
+    } catch {}
+  }
+}
+
+const querySessionDb = (sql, params = []) => queryDb(path.join(userData, 'agent-session-domain.db'), sql, params)
+
+function getRecord(sessionId) {
+  const row = querySessionDb('SELECT record_json FROM agent_session_records WHERE session_id = ?', [sessionId])[0]
+  return row ? JSON.parse(row.record_json) : null
+}
+
+async function evalRetry(page, fn, arg) {
+  for (let i = 0; i < 5; i += 1) {
+    try {
+      return await page.evaluate(fn, arg)
+    } catch (err) {
+      if (i < 4 && /Execution context was destroyed|Cannot find context/i.test(String(err?.message || err))) {
+        await page.waitForFunction(() => Boolean(window.api?.runtime?.call), { timeout: 20_000 })
+        await sleep(500)
+        continue
+      }
+      throw err
+    }
+  }
+}
+
+async function rpc(page, method, params = {}, withOrch = false) {
+  const payload = {
+    method,
+    params,
+    ...(withOrch ? { orchestration: { contractVersion: 1, requestId: crypto.randomUUID() } } : {})
+  }
+  const resp = await evalRetry(page, (arg) => window.api.runtime.call(arg), payload)
+  if (!resp || resp.ok === false) throw new Error(`RPC ${method} failed: ${JSON.stringify(resp)}`)
+  return resp.result ?? resp.data ?? resp
+}
+
+async function getActiveAccount(page, prov = provider) {
+  return await evalRetry(
+    page,
+    async (kind) => {
+      const res = kind === '__P10__' ? await window.api.__P10__Accounts.list() : await window.api.__P00__Accounts.list()
+      return res?.activeAccountId ?? null
+    },
+    prov
+  )
+}
+
+async function selectAccount(page, accountId, prov = provider) {
+  return await evalRetry(
+    page,
+    async ({ kind, id }) => {
+      if (kind === '__P10__') return await window.api.__P10__Accounts.select({ accountId: id })
+      return await window.api.__P00__Accounts.select({ accountId: id })
+    },
+    { kind: prov, id: accountId }
+  )
+}
+
+async function getSettings(page) {
+  return await evalRetry(page, async () => {
+    if (window.api?.settings?.get) return await window.api.settings.get()
+    return null
+  }).catch(() => null)
+}
+
+function readPersistedSettings() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(path.join(userData, '__P70__-data.json'), 'utf8'))
+    return raw?.settings ?? null
+  } catch {
+    return null
+  }
+}
+
+async function getCooldowns(page) {
+  const live = await getSettings(page)
+  const persisted = readPersistedSettings()
+  const cd = live?.accountCooldowns?.[provider] ?? persisted?.accountCooldowns?.[provider] ?? {}
+  return cd
+}
+
+async function checkCase11NoAResetOnBorC(page, resetASec) {
+  const cd = await getCooldowns(page)
+  const resetAMs = resetASec * 1000
+  const badEntries = []
+  for (const [k, v] of Object.entries(cd || {})) {
+    const lower = k.toLowerCase()
+    const isB = lower.includes(ACCT.B.toLowerCase()) || lower.includes(':b:') || lower.endsWith(':b')
+    const isC = lower.includes(ACCT.C.toLowerCase()) || lower.includes(':c:') || lower.endsWith(':c')
+    if ((isB || isC) && typeof v === 'number' && Math.abs(v - resetAMs) < 15_000) {
+      badEntries.push({ key: k, value: v, resetAMs })
+    }
+  }
+  return { ok: badEntries.length === 0, cooldowns: cd, badEntries }
+}
+
+async function refreshUsage(page, prov = provider) {
+  await evalRetry(
+    page,
+    async (kind) => {
+      if (kind === '__P00__') {
+        await window.api.rateLimits?.refresh__P02__ForTarget?.({ runtime: 'host', wslDistro: null }).catch(() => {})
+        await window.api.rateLimits?.fetchInactive__P02__Accounts?.(false, true).catch(() => {})
+        await window.api.__P00__Usage?.refresh?.().catch(() => {})
+      } else {
+        await window.api.rateLimits?.refresh__P12__ForTarget?.({ runtime: 'host', wslDistro: null }).catch(() => {})
+        await window.api.rateLimits?.fetchInactive__P12__Accounts?.(true).catch(() => {})
+        await window.api.__P10__Usage?.refresh?.().catch(() => {})
+      }
+      await window.api.rateLimits?.refresh?.([kind]).catch(() => {})
+    },
+    prov
+  )
+}
+
+async function waitForUsageReading(page, targetPct, prov = provider, timeoutMs = 15_000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    await refreshUsage(page, prov)
+    const state = await evalRetry(page, () => window.api.rateLimits?.get?.()).catch(() => null)
+    const cur = state?.[prov]?.session?.usedPercent
+    if (cur === targetPct) return state?.[prov]
+    await sleep(600)
+  }
+  return null
+}
+
+async function setPausedAccounts(page, prov, ids) {
+  await evalRetry(
+    page,
+    async ({ p, list }) => {
+      await window.api.settings.set({ pausedAccounts: { [p]: list } })
+    },
+    { p: prov, list: ids }
+  )
+}
+
+async function launchChat(page, text, prov = provider, presentation = 'background') {
+  const worktree = `path:${repoDir}`
+  const res = await rpc(page, 'agent.launch', {
+    agent: prov,
+    surface: 'chat',
+    target: { kind: 'existing', worktree },
+    prompt: { text, delivery: 'submit' },
+    ...(prov==='__P10__' && text.includes('tag=c7a]') ? {sessionOptions:{mode:'plan'}}:{}),
+    presentation
+  })
+  const a = res.outcome ?? res
+  const sid = a.sessionId ?? a.__P70__SessionId ?? String(a.handle || '').split(':').pop()
+  out('launch', { prov, sid, text: text.slice(0, 80) })
+  return sid
+}
+
+async function closeChat(page, sid) {
+  return await rpc(page, 'agentSession.close', { sessionId: sid })
+}
+
+async function focusChatInUi(page, sid) {
+  const dismissTips = async () => {
+    await evalRetry(page, () => {
+      for (const label of ['Use Chat UI', 'Got it', 'Keep Minimal', 'Not now', 'Skip', 'Dismiss']) {
+        const btn = Array.from(document.querySelectorAll('button')).find((b) => b.innerText?.trim() === label)
+        if (btn) btn.click()
+      }
+    }).catch(() => {})
+  }
+  await dismissTips()
+  await sleep(300)
+  const needsWs = await evalRetry(page, () => (document.body?.innerText || '').includes('Select a workspace from the sidebar')).catch(() => false)
+  if (needsWs) {
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      await page.keyboard.press('Meta+Shift+ArrowDown').catch(() => {})
+      await sleep(500)
+      let still = await evalRetry(page, () => (document.body?.innerText || '').includes('Select a workspace from the sidebar')).catch(() => false)
+      if (!still) break
+      try {
+        const mainLoc = page.getByText('main', { exact: true }).first()
+        if (await mainLoc.isVisible({ timeout: 1000 }).catch(() => false)) {
+          await mainLoc.click({ force: true, timeout: 2500 })
+        }
+      } catch {}
+      await sleep(600)
+      still = await evalRetry(page, () => (document.body?.innerText || '').includes('Select a workspace from the sidebar')).catch(() => false)
+      if (!still) break
+    }
+  }
+  await rpc(page, 'agentSession.reveal', { sessionId: sid }).catch(() => {})
+  await sleep(900)
+  await dismissTips()
+  await sleep(400)
+}
+
+function inspectSnapContains(tag, account, needle) {
+  const entries = readServerLog().filter((e) => e.event === 'input' && e.provider === provider && e.account === account && e.scen?.tag === tag)
+  const continues = entries.filter((e) => /^Continue\b/i.test(e.lastUser || ''))
+  const first = continues[0] || entries[0]
+  if (!first?.snapFile || !fs.existsSync(first.snapFile)) {
+    return { found: false, continueCount: continues.length, totalInputs: entries.length, sameConversation: false }
+  }
+  const raw = fs.readFileSync(first.snapFile, 'utf8')
+  return {
+    found: true,
+    continueCount: continues.length,
+    totalInputs: entries.length,
+    sameConversation: raw.includes(needle),
+    lastUser: first.lastUser,
+    snapFile: first.snapFile
+  }
+}
+
+function summarizeTelemetry() {
+  const all = readTelemetryLog()
+  const attempts = all
+    .filter((e) => e.event === 'automatic_account_switch_attempt')
+    .map((e) => ({
+      provider: e.properties?.provider,
+      surface: e.properties?.surface,
+      outcome: e.properties?.outcome,
+      reason: e.properties?.reason,
+      skip_reason: e.properties?.skip_reason,
+      hop: e.properties?.hop,
+      previous: e.properties?.previous
+    }))
+  const continued = all
+    .filter((e) => e.event === 'automatic_account_switch_continued')
+    .map((e) => ({
+      provider: e.properties?.provider,
+      surface: e.properties?.surface,
+      result: e.properties?.result,
+      hop: e.properties?.hop
+    }))
+  return { attempts, continued }
+}
+
+async function waitForTelemetryFlush(minAttempts = 0, minContinued = 0, timeoutMs = 18_000) {
+  await waitFor(
+    () => {
+      const t = summarizeTelemetry()
+      return t.attempts.length >= minAttempts && t.continued.length >= minContinued
+    },
+    timeoutMs,
+    `telemetry (${minAttempts} attempts, ${minContinued} continued)`,
+    500
+  ).catch(() => {})
+  await sleep(1500)
+  return summarizeTelemetry()
+}
+
+async function readVisibleBannerText(page) {
+  return await evalRetry(page, () => {
+    const text = document.body?.innerText || ''
+    const lines = text.split('\n').map((l) => l.trim()).filter(Boolean)
+    const bannerLines = lines.filter((l) => /usage limit|resets|continue|automatically|switch|account|limit|auto at/i.test(l))
+    return { bannerLines, tail: lines.slice(-25) }
+  })
+}
+
+async function getPublishedUsageLimitState(page, sid) {
+  const show = await rpc(page, 'agent.show', { id: sid }).catch(() => null)
+  return { show, rec: getRecord(sid) }
+}
+
+function expectedTimeSubstrings(sec) {
+  const d = new Date(sec * 1000)
+  const candidates = []
+  for (const deltaMin of [-1, 0, 1]) {
+    const t = new Date(d.getTime() + deltaMin * 60_000)
+    const h24 = t.getHours()
+    const h12 = h24 % 12 || 12
+    const mm = String(t.getMinutes()).padStart(2, '0')
+    const ampm = h24 >= 12 ? 'pm' : 'am'
+    candidates.push(`${h12}:${mm}`, `${h12}:${mm} ${ampm}`, `${String(h24).padStart(2, '0')}:${mm}`)
+  }
+  return [...new Set(candidates)]
+}
+
+const browser = await chromium.connectOverCDP(`http://127.0.0.1:${cdpPort}`)
+const ctx = browser.contexts()[0]
+while (!ctx.pages().length) await sleep(100)
+const page = ctx.pages()[0]
+await page.setViewportSize({ width: 1280, height: 800 })
+await page.waitForFunction(() => window.api?.runtime?.call !== undefined, { timeout: 30_000 })
+
+async function setupBase() {
+  await sleep(2000)
+  if (phase === 1) {
+    await evalRetry(page, async (p) => {
+      await window.api.repos.add({ path: p, kind: 'git' })
+    }, repoDir)
+    await sleep(1000)
+    await page.getByText('main',{exact:true}).first().click({timeout:2000}).catch(()=>{})
+  }
+}
+
+async function runCase() {
+  await setupBase()
+  const summary = { caseName, provider, phase, passed: false, details: {} }
+  const nowSec = () => Math.floor(Date.now() / 1000)
+
+
+
+  if(caseName==='helper'){
+    const resetAtSec=nowSec()+3600
+    await setPausedAccounts(page,provider,[ACCT.C])
+    setUsageControl({accounts:{A:{limited:true,usagePct:100,resetAtSec},B:{limited:false,usagePct:5,resetAtSec},C:{limited:false,usagePct:5,resetAtSec}}})
+    await refreshUsage(page)
+    await launchChat(page,'[SCEN:helper-subagent tag=sub hold=rel_sub] PARENT_UNIQUE Test with helper.')
+    const started=await waitFor(()=>readServerLog().some(e=>e.provider===provider&&e.tag==='sub'&&e.subagent&&e.account==='A'),20000,'helper request')
+    fs.writeFileSync(path.join(runDir,'rel_sub'),'go')
+    await waitFor(()=>readServerLog().some(e=>e.provider===provider&&e.tag==='sub'&&e.status===200&&e.account==='B'&&!e.subagent),45000,'resumed parent')
+    await sleep(4000)
+    const snap=inspectSnapContains('sub','B','PARENT_UNIQUE')
+    const activeAfter=await getActiveAccount(page)
+    summary.details={started,snap,activeAfter}
+    summary.passed=started&&snap.sameConversation&&snap.continueCount===1&&activeAfter===ACCT.B
+    fs.writeFileSync(path.join(runDir,'release-sub-sub'),'go')
+  } else if (caseName==='mail') {
+    const resetAtSec=nowSec()+3600
+    await setPausedAccounts(page,provider,[ACCT.B,ACCT.C])
+    setUsageControl({accounts:{A:{limited:false,usagePct:5,resetAtSec},B:{limited:false,usagePct:5,resetAtSec},C:{limited:false,usagePct:5,resetAtSec}}})
+    await refreshUsage(page)
+    const sender=await launchChat(page,'[SCEN:always200 tag=sender] First chat.')
+    await waitFor(()=>readServerLog().some(e=>e.tag==='sender'&&e.status===200),45000,'sender')
+    setUsageControl({accounts:{A:{limited:true,usagePct:100,resetAtSec},B:{limited:false,usagePct:5,resetAtSec},C:{limited:false,usagePct:5,resetAtSec}}})
+    await refreshUsage(page)
+    const receiver=await launchChat(page,'[SCEN:plain tag=mail_start] Waiting chat.')
+    await waitFor(()=>readServerLog().some(e=>e.tag==='mail_start'&&e.status===429),45000,'receiver')
+    await sleep(3000)
+    await rpc(page,'orchestration.send',{from:'__P70___session_id:'+sender,to:'__P70___session_id:'+receiver,type:'handoff',subject:'More work',body:'MAIL_UNIQUE_27'},true)
+    const count=()=>readServerLog().filter(e=>e.event==='input' && e.provider===provider && e.lastUser?.includes('MAIL_UNIQUE_27')).length
+    await sleep(3000)
+    const before=count()
+    await setPausedAccounts(page,provider,[])
+    await selectAccount(page,ACCT.B)
+    await waitFor(()=>count(),45000,'held delivery').catch(()=>{})
+    await sleep(6000)
+    const selected=await getActiveAccount(page)===ACCT.B
+    const resumes=inspectSnapContains('mail_start','B','Waiting chat.').continueCount
+    const mails=count()
+    summary.details={before,selected,resumes,mails}
+    summary.passed=before===0&&selected&&resumes===1&&mails===1
+  }
+  else if (caseName === 'case1a' || caseName === 'ctrl1a') {
+    const isCtrl = caseName === 'ctrl1a'
+    const resetA = nowSec() + 3600
+    const resetB = nowSec() + 7200
+    const resetC = nowSec() + 10800
+    await setPausedAccounts(page, provider, [ACCT.C])
+    setUsageControl({
+      accounts: {
+        A: { limited: false, usagePct: 5, resetAtSec: resetA },
+        B: { limited: false, usagePct: 5, resetAtSec: resetB },
+        C: { limited: false, usagePct: 5, resetAtSec: resetC }
+      }
+    })
+    await refreshUsage(page)
+    await sleep(800)
+
+    const relX = 'rel_c1a_x'
+    const sidX = await launchChat(page, `[SCEN:late tag=c1a_x hold=${relX}] UNIQUE_PROMPT_C1A_X long turn on A.`)
+    await waitFor(() => fs.existsSync(path.join(runDir, `started-${relX}`)), 45_000, 'X long turn started on A')
+    out('x_running_on_A', { sidX })
+
+    setUsageControl({
+      accounts: {
+        A: { limited: true, usagePct: 100, resetAtSec: resetA },
+        B: { limited: false, usagePct: 5, resetAtSec: resetB },
+        C: { limited: false, usagePct: 5, resetAtSec: resetC }
+      }
+    })
+    await refreshUsage(page)
+    const sidM = await launchChat(page, `[SCEN:plain tag=c1a_m] Move computer from A to B.`)
+    await waitFor(() => readServerLog().find((e) => e.provider === provider && e.account === 'B' && e.status === 200 && e.tag === 'c1a_m'), 45_000, 'M finished on B')
+    await sleep(1000)
+    const activeAfterM = await getActiveAccount(page)
+    out('moved_to_B', { sidM, activeAfterM })
+
+
+    setUsageControl({
+      accounts: {
+        A: { limited: true, usagePct: 100, resetAtSec: resetA },
+        B: { limited: true, usageStatus: 500, resetAtSec: resetB },
+        C: { limited: false, usagePct: 5, resetAtSec: resetC }
+      }
+    })
+    const sidN = await launchChat(page, `[SCEN:plain tag=c1a_n] Use up account B by stopping.`)
+    await waitFor(() => readServerLog().find((e) => e.provider === provider && e.account === 'B' && e.status === 429 && e.tag === 'c1a_n'), 45_000, 'N hit 429 on B')
+    await sleep(2500)
+    const cdAfterN = await getCooldowns(page)
+    out('cooldowns_after_N', cdAfterN)
+
+    await closeChat(page, sidN)
+    await sleep(800)
+
+    await setPausedAccounts(page, provider, [])
+    await refreshUsage(page)
+    await sleep(1500)
+    const activeBeforeRelease = await getActiveAccount(page)
+    out('before_release_X', { activeBeforeRelease })
+
+    fs.writeFileSync(path.join(runDir, relX), 'go\n')
+    await waitFor(() => readServerLog().find((e) => e.provider === provider && e.account === 'A' && e.status === 429 && e.tag === 'c1a_x'), 45_000, 'X hit 429 on A')
+    const tStopX = Date.now()
+
+    if (isCtrl) {
+      await sleep(15_000)
+      const activeAfter = await getActiveAccount(page)
+      const bPostReqsForX = readServerLog().filter((e) => e.provider === provider && e.method === 'POST' && e.account === 'B' && e.tag === 'c1a_x').length
+      const cReqs = readServerLog().filter((e) => e.provider === provider && e.method === 'POST' && e.account === 'C' && e.tag === 'c1a_x')
+      const xRec = getRecord(sidX)
+      summary.details = { activeAfterM, activeBeforeRelease, activeAfter, bPostReqsForX, cReqCount: cReqs.length, xLaunched: xRec?.launchedAccount?.accountId }
+      summary.passed = activeAfter === ACCT.B && bPostReqsForX === 0 && cReqs.length === 0
+    } else {
+      await waitFor(() => readServerLog().find((e) => e.provider === provider && e.account === 'C' && e.status === 200 && e.tag === 'c1a_x'), 35_000, 'X continued on C')
+      const switchMs = Date.now() - tStopX
+      await sleep(2000)
+      const activeAfter = await getActiveAccount(page)
+      const bPostReqsForX = readServerLog().filter((e) => e.provider === provider && e.method === 'POST' && e.account === 'B' && e.tag === 'c1a_x').length
+      const xSnap = inspectSnapContains('c1a_x', 'C', 'UNIQUE_PROMPT_C1A_X')
+      const c11 = await checkCase11NoAResetOnBorC(page, resetA)
+      const tel = await waitForTelemetryFlush(2, 2, 16_000)
+      summary.details = { switchMs, activeAfterM, activeBeforeRelease, activeAfter, bPostReqsForX, xSnap, c11, tel, cdAfterN }
+      summary.passed =
+        activeAfterM === ACCT.B &&
+        activeBeforeRelease === ACCT.B &&
+        activeAfter === ACCT.C &&
+        bPostReqsForX === 0 &&
+        switchMs < 20_000 &&
+        xSnap.continueCount === 1 &&
+        xSnap.sameConversation &&
+        c11.ok
+    }
+  }
+
+
+
+  else if (caseName === 'case1b' || caseName === 'ctrl1b') {
+    const isCtrl = caseName === 'ctrl1b'
+    const resetA = nowSec() + 3600
+    const resetB = nowSec() + 7200
+    const resetC = nowSec() + 10800
+    setUsageControl({
+      accounts: {
+        A: { limited: false, usagePct: 5, resetAtSec: resetA },
+        B: { limited: false, usagePct: 5, resetAtSec: resetB },
+        C: { limited: false, usagePct: 5, resetAtSec: resetC }
+      }
+    })
+    await refreshUsage(page)
+    await sleep(800)
+
+    const relX = 'rel_c1b_x'
+    const sidX = await launchChat(page, `[SCEN:late tag=c1b_x hold=${relX}] UNIQUE_PROMPT_C1B_X long turn on A.`)
+    await waitFor(() => fs.existsSync(path.join(runDir, `started-${relX}`)), 45_000, 'X long turn started on A')
+
+    setUsageControl({
+      accounts: {
+        A: { limited: true, usagePct: 100, resetAtSec: resetA },
+        B: { limited: false, usagePct: 5, resetAtSec: resetB },
+        C: { limited: false, usagePct: 5, resetAtSec: resetC }
+      }
+    })
+    await refreshUsage(page)
+    await launchChat(page, `[SCEN:plain tag=c1b_m] Move computer from A to B.`)
+    await waitFor(() => readServerLog().find((e) => e.provider === provider && e.account === 'B' && e.status === 200 && e.tag === 'c1b_m'), 45_000, 'M finished on B')
+    await sleep(1000)
+    const activeAfterM = await getActiveAccount(page)
+
+    setUsageControl({
+      accounts: {
+        A: { limited: true, usagePct: 100, resetAtSec: resetA },
+        B: { limited: true, usagePct: 100, resetAtSec: resetB },
+        C: { limited: false, usagePct: 5, resetAtSec: resetC }
+      }
+    })
+    const bReading = await waitForUsageReading(page, 100)
+    await sleep(1000)
+    const cdBeforeX = await getCooldowns(page)
+    const bHasCooldownBeforeX = Object.keys(cdBeforeX).some((k) => k.toLowerCase().includes(ACCT.B.toLowerCase()))
+    out('b_reading_before_X', { bReading, bHasCooldownBeforeX })
+
+    fs.writeFileSync(path.join(runDir, relX), 'go\n')
+    await waitFor(() => readServerLog().find((e) => e.provider === provider && e.account === 'A' && e.status === 429 && e.tag === 'c1b_x'), 45_000, 'X hit 429 on A')
+    const tStopX = Date.now()
+
+    if (isCtrl) {
+      await sleep(15_000)
+      const activeAfter = await getActiveAccount(page)
+      const cReqs = readServerLog().filter((e) => e.provider === provider && e.method === 'POST' && e.account === 'C' && e.tag === 'c1b_x')
+      summary.details = { activeAfterM, bReading, bHasCooldownBeforeX, activeAfter, cReqCount: cReqs.length }
+      summary.passed = activeAfter === ACCT.B && cReqs.length === 0
+    } else {
+      await waitFor(() => readServerLog().find((e) => e.provider === provider && e.account === 'C' && e.status === 200 && e.tag === 'c1b_x'), 35_000, 'X continued on C')
+      const switchMs = Date.now() - tStopX
+      await sleep(2000)
+      const activeAfter = await getActiveAccount(page)
+      const bPostReqsForX = readServerLog().filter((e) => e.provider === provider && e.method === 'POST' && e.account === 'B' && e.tag === 'c1b_x').length
+      const xSnap = inspectSnapContains('c1b_x', 'C', 'UNIQUE_PROMPT_C1B_X')
+      const c11 = await checkCase11NoAResetOnBorC(page, resetA)
+      const tel = await waitForTelemetryFlush(2, 2, 16_000)
+      const movedAttempts = tel.attempts.filter((a) => a.outcome === 'moved')
+      const startedContinued = tel.continued.filter((c) => c.result === 'turn_started')
+      summary.details = {
+        switchMs,
+        activeAfterM,
+        bReading,
+        bHasCooldownBeforeX,
+        bPostReqsForX,
+        activeAfter,
+        xSnap,
+        c11,
+        tel,
+        movedAttemptCount: movedAttempts.length,
+        startedContinuedCount: startedContinued.length
+      }
+      summary.passed =
+        activeAfterM === ACCT.B &&
+        !bHasCooldownBeforeX &&
+        bPostReqsForX === 0 &&
+        activeAfter === ACCT.C &&
+        switchMs < 20_000 &&
+        xSnap.continueCount === 1 &&
+        xSnap.sameConversation &&
+        c11.ok &&
+        movedAttempts.length === 2 &&
+        startedContinued.length === 2
+    }
+  }
+
+
+
+  else if (caseName === 'case2') {
+    const resetA = nowSec() + 3600
+    const resetB = nowSec() + 7200
+    const resetC = nowSec() + 10800
+    setUsageControl({
+      accounts: {
+        A: { limited: false, usagePct: 5, resetAtSec: resetA },
+        B: { limited: false, usagePct: 5, resetAtSec: resetB },
+        C: { limited: false, usagePct: 5, resetAtSec: resetC }
+      }
+    })
+    await refreshUsage(page)
+    await sleep(800)
+
+    const relX = 'rel_c2_x'
+    await launchChat(page, `[SCEN:late tag=c2_x hold=${relX}] UNIQUE_PROMPT_C2_X long turn on A.`)
+    await waitFor(() => fs.existsSync(path.join(runDir, `started-${relX}`)), 45_000, 'X long turn started')
+
+    setUsageControl({
+      accounts: {
+        A: { limited: true, usagePct: 100, resetAtSec: resetA },
+        B: { limited: false, usagePct: 5, resetAtSec: resetB },
+        C: { limited: false, usagePct: 5, resetAtSec: resetC }
+      }
+    })
+    await refreshUsage(page)
+    await launchChat(page, `[SCEN:plain tag=c2_m] Move computer to B.`)
+    await waitFor(() => readServerLog().find((e) => e.provider === provider && e.account === 'B' && e.status === 200 && e.tag === 'c2_m'), 45_000, 'M finished on B')
+    await sleep(1000)
+
+    fs.writeFileSync(path.join(runDir, relX), 'go\n')
+    await waitFor(() => readServerLog().find((e) => e.provider === provider && e.account === 'B' && e.status === 200 && e.tag === 'c2_x'), 35_000, 'X followed to B')
+    await sleep(6000)
+
+    const activeAfter = await getActiveAccount(page)
+    const cReqs = readServerLog().filter((e) => e.provider === provider && e.method === 'POST' && e.account === 'C')
+    const xSnap = inspectSnapContains('c2_x', 'B', 'UNIQUE_PROMPT_C2_X')
+    const c11 = await checkCase11NoAResetOnBorC(page, resetA)
+    const tel = await waitForTelemetryFlush(2, 2, 16_000)
+    const movedAttempts = tel.attempts.filter((a) => a.outcome === 'moved')
+    const startedContinued = tel.continued.filter((c) => c.result === 'turn_started')
+
+    summary.details = { activeAfter, cReqCount: cReqs.length, xSnap, c11, tel }
+    summary.passed =
+      activeAfter === ACCT.B &&
+      cReqs.length === 0 &&
+      xSnap.continueCount === 1 &&
+      xSnap.sameConversation &&
+      c11.ok &&
+      movedAttempts.length === 2 &&
+      startedContinued.length === 2
+  }
+
+
+
+  else if (caseName === 'case3') {
+    const resetA = nowSec() + 3600
+    const resetB = nowSec() + 7200
+    const resetC = nowSec() + 10800
+    setUsageControl({
+      accounts: {
+        A: { limited: false, usagePct: 5, resetAtSec: resetA },
+        B: { limited: false, usagePct: 5, resetAtSec: resetB },
+        C: { limited: false, usagePct: 5, resetAtSec: resetC }
+      }
+    })
+    await refreshUsage(page)
+    await sleep(800)
+
+    const relX = 'rel_c3_x'
+    const relY = 'rel_c3_y'
+    await launchChat(page, `[SCEN:late tag=c3_x hold=${relX}] UNIQUE_PROMPT_C3_X long turn on A.`)
+    await launchChat(page, `[SCEN:late tag=c3_y hold=${relY}] UNIQUE_PROMPT_C3_Y long turn on A.`)
+    await waitFor(() => fs.existsSync(path.join(runDir, `started-${relX}`)) && fs.existsSync(path.join(runDir, `started-${relY}`)), 50_000, 'X and Y started on A')
+
+    setUsageControl({
+      accounts: {
+        A: { limited: true, usagePct: 100, resetAtSec: resetA },
+        B: { limited: false, usagePct: 5, resetAtSec: resetB },
+        C: { limited: false, usagePct: 5, resetAtSec: resetC }
+      }
+    })
+    await refreshUsage(page)
+    await launchChat(page, `[SCEN:plain tag=c3_m] Move computer to B.`)
+    await waitFor(() => readServerLog().find((e) => e.provider === provider && e.account === 'B' && e.status === 200 && e.tag === 'c3_m'), 45_000, 'M finished on B')
+    await sleep(1000)
+
+    setUsageControl({
+      accounts: {
+        A: { limited: true, usagePct: 100, resetAtSec: resetA },
+        B: { limited: true, usagePct: 100, resetAtSec: resetB },
+        C: { limited: false, usagePct: 5, resetAtSec: resetC }
+      }
+    })
+    await waitForUsageReading(page, 100)
+    await sleep(1000)
+
+    fs.writeFileSync(path.join(runDir, relX), 'go\n')
+    fs.writeFileSync(path.join(runDir, relY), 'go\n')
+    await waitFor(
+      () =>
+        readServerLog().some((e) => e.provider === provider && e.account === 'C' && e.status === 200 && e.tag === 'c3_x') &&
+        readServerLog().some((e) => e.provider === provider && e.account === 'C' && e.status === 200 && e.tag === 'c3_y'),
+      45_000,
+      'both X and Y continued on C'
+    )
+    await sleep(5000)
+
+    const activeAfter = await getActiveAccount(page)
+    const bPostReqsForXY = readServerLog().filter((e) => e.provider === provider && e.method === 'POST' && e.account === 'B' && (e.tag === 'c3_x' || e.tag === 'c3_y')).length
+    const xSnap = inspectSnapContains('c3_x', 'C', 'UNIQUE_PROMPT_C3_X')
+    const ySnap = inspectSnapContains('c3_y', 'C', 'UNIQUE_PROMPT_C3_Y')
+    const c11 = await checkCase11NoAResetOnBorC(page, resetA)
+    const tel = await waitForTelemetryFlush(3, 3, 16_000)
+
+    summary.details = { activeAfter, bPostReqsForXY, xSnap, ySnap, c11, tel }
+    summary.passed =
+      activeAfter === ACCT.C &&
+      bPostReqsForXY === 0 &&
+      xSnap.continueCount === 1 &&
+      xSnap.sameConversation &&
+      ySnap.continueCount === 1 &&
+      ySnap.sameConversation &&
+      c11.ok
+  }
+
+
+
+  else if (caseName === 'case4a') {
+    const resetA = nowSec() + 65
+    const resetB = nowSec() + 3600
+    const resetC = nowSec() + 7200
+    await setPausedAccounts(page, provider, [ACCT.C])
+    setUsageControl({
+      accounts: {
+        A: { limited: false, usagePct: 5, resetAtSec: resetA },
+        B: { limited: false, usagePct: 5, resetAtSec: resetB },
+        C: { limited: false, usagePct: 5, resetAtSec: resetC }
+      }
+    })
+    await refreshUsage(page)
+    await sleep(800)
+
+    const relX = 'rel_c4a_x'
+    const sidX = await launchChat(page, `[SCEN:late tag=c4a_x hold=${relX}] UNIQUE_PROMPT_C4A_X long turn on A.`, provider, 'foreground')
+    await waitFor(() => fs.existsSync(path.join(runDir, `started-${relX}`)), 45_000, 'X started on A')
+
+    setUsageControl({
+      accounts: {
+        A: { limited: true, usagePct: 100, resetAtSec: resetA },
+        B: { limited: false, usagePct: 5, resetAtSec: resetB },
+        C: { limited: false, usagePct: 5, resetAtSec: resetC }
+      }
+    })
+    await refreshUsage(page)
+    await launchChat(page, `[SCEN:plain tag=c4a_m] Move computer to B.`)
+    await waitFor(() => readServerLog().find((e) => e.provider === provider && e.account === 'B' && e.status === 200 && e.tag === 'c4a_m'), 45_000, 'M finished on B')
+
+    await setPausedAccounts(page, provider, [])
+    setUsageControl({
+      accounts: {
+        A: { limited: true, usagePct: 100, resetAtSec: resetA },
+        B: { limited: true, usagePct: 100, resetAtSec: resetB },
+        C: { limited: true, usagePct: 100, resetAtSec: resetC }
+      }
+    })
+    await refreshUsage(page)
+
+    const sidN = await launchChat(page, `[SCEN:plain tag=c4a_n] UNIQUE_PROMPT_C4A_N stop on B.`)
+    await waitFor(() => readServerLog().find((e) => e.provider === provider && e.account === 'B' && e.status === 429 && e.tag === 'c4a_n'), 45_000, 'N hit 429 on B')
+
+    fs.writeFileSync(path.join(runDir, relX), 'go\n')
+    await waitFor(() => readServerLog().find((e) => e.provider === provider && e.account === 'A' && e.status === 429 && e.tag === 'c4a_x'), 45_000, 'X hit 429 on A')
+    await sleep(3000)
+
+    const secLeftBeforeUi = resetA - nowSec()
+    await focusChatInUi(page, sidX)
+    const uiX = await readVisibleBannerText(page)
+    await focusChatInUi(page, sidN)
+    const uiN = await readVisibleBannerText(page)
+    const expectedA = expectedTimeSubstrings(resetA)
+    const expectedB = expectedTimeSubstrings(resetB)
+    const xBannerStr = uiX.bannerLines.join(' | ').toLowerCase()
+    const nBannerStr = uiN.bannerLines.join(' | ').toLowerCase()
+    const xShowsA = expectedA.some((s) => xBannerStr.includes(s.toLowerCase()))
+    const nShowsA = expectedA.some((s) => nBannerStr.includes(s.toLowerCase()))
+    const xShowsB = expectedB.some((s) => xBannerStr.includes(s.toLowerCase()))
+    out('case4a_ui', { secLeftBeforeUi, expectedA, expectedB, xShowsA, nShowsA, xShowsB, uiX: uiX.bannerLines, uiN: uiN.bannerLines })
+
+    let lastRefresh = 0
+    await waitFor(
+      async () => {
+        if (nowSec() >= resetA && Date.now() - lastRefresh > 5000) {
+          lastRefresh = Date.now()
+          await refreshUsage(page).catch(() => {})
+        }
+        const log = readServerLog()
+        const xOk = log.some((e) => e.provider === provider && e.account === 'A' && e.status === 200 && e.tag === 'c4a_x' && !e.action)
+        const nOk = log.some((e) => e.provider === provider && e.account === 'A' && e.status === 200 && e.tag === 'c4a_n' && !e.action)
+        return xOk && nOk
+      },
+      150_000,
+      'both X and N continued on A after resetA',
+      1000
+    )
+    await sleep(4000)
+
+    const activeAfter = await getActiveAccount(page)
+    const xSnap = inspectSnapContains('c4a_x', 'A', 'UNIQUE_PROMPT_C4A_X')
+    const nSnap = inspectSnapContains('c4a_n', 'A', 'UNIQUE_PROMPT_C4A_N')
+    const autoLineX = (uiX.bannerLines.find((l) => /__P70__ will continue|auto at/i.test(l)) || xBannerStr).split(/__P70__ will continue/i).at(-1)
+    const xShowsAutoA = expectedA.some((s) => autoLineX.toLowerCase().includes(s.toLowerCase()))
+    const xShowsAutoB = expectedB.some((s) => autoLineX.toLowerCase().includes(s.toLowerCase()))
+    summary.details = { resetA, resetB, secLeftBeforeUi, expectedA, xShowsA, nShowsA, xShowsB, xShowsAutoA, xShowsAutoB, autoLineX, uiX, uiN, activeAfter, xSnap, nSnap }
+    summary.passed =
+      xShowsAutoA &&
+      !xShowsAutoB &&
+      activeAfter === ACCT.A &&
+      xSnap.continueCount === 1 &&
+      nSnap.continueCount === 1
+  }
+
+
+
+  else if (caseName === 'case4b') {
+    const resetA = nowSec() + 50
+    const resetB = nowSec() + 100
+    const resetC = nowSec() + 3600
+    setUsageControl({
+      accounts: {
+        A: { limited: false, usagePct: 5, resetAtSec: resetA },
+        B: { limited: false, usagePct: 5, resetAtSec: resetB },
+        C: { limited: true, usagePct: 100, resetAtSec: resetC }
+      }
+    })
+    await refreshUsage(page)
+    await sleep(800)
+
+    const relX = 'rel_c4b_x'
+    const sidX = await launchChat(page, `[SCEN:late tag=c4b_x hold=${relX}] UNIQUE_PROMPT_C4B_X long turn on A.`, provider, 'foreground')
+    await waitFor(() => fs.existsSync(path.join(runDir, `started-${relX}`)), 45_000, 'X started on A')
+
+    setUsageControl({
+      accounts: {
+        A: { limited: true, usagePct: 100, resetAtSec: resetA },
+        B: { limited: false, usagePct: 5, resetAtSec: resetB },
+        C: { limited: true, usagePct: 100, resetAtSec: resetC }
+      }
+    })
+    await refreshUsage(page)
+    await launchChat(page, `[SCEN:plain tag=c4b_m] Move computer to B.`)
+    await waitFor(() => readServerLog().find((e) => e.provider === provider && e.account === 'B' && e.status === 200 && e.tag === 'c4b_m'), 45_000, 'M finished on B')
+
+    await setPausedAccounts(page, provider, [ACCT.A])
+    setUsageControl({
+      accounts: {
+        A: { limited: true, usagePct: 100, resetAtSec: resetA },
+        B: { limited: true, usagePct: 100, resetAtSec: resetB },
+        C: { limited: true, usagePct: 100, resetAtSec: resetC }
+      }
+    })
+    await waitForUsageReading(page, 100)
+    await sleep(800)
+
+    const sidN = await launchChat(page, `[SCEN:plain tag=c4b_n] UNIQUE_PROMPT_C4B_N stop on B.`)
+    await waitFor(() => readServerLog().find((e) => e.provider === provider && e.account === 'B' && e.status === 429 && e.tag === 'c4b_n'), 45_000, 'N hit 429 on B')
+
+    fs.writeFileSync(path.join(runDir, relX), 'go\n')
+    await waitFor(() => readServerLog().find((e) => e.provider === provider && e.account === 'A' && e.status === 429 && e.tag === 'c4b_x'), 45_000, 'X hit 429 on A')
+    await sleep(3000)
+
+    await focusChatInUi(page, sidX)
+    const uiX = await readVisibleBannerText(page)
+    const expectedA = expectedTimeSubstrings(resetA)
+    const expectedB = expectedTimeSubstrings(resetB)
+    const xBannerStr = uiX.bannerLines.join(' | ').toLowerCase()
+    const xShowsB = expectedB.some((s) => xBannerStr.includes(s.toLowerCase()))
+    out('case4b_ui', { resetA, resetB, expectedA, expectedB, xShowsB, uiX: uiX.bannerLines })
+
+    while (nowSec() < resetA + 12) await sleep(1000)
+    await refreshUsage(page)
+    await sleep(6000)
+    const activeAfterResetA = await getActiveAccount(page)
+    const a200AfterResetA = readServerLog().filter((e) => e.provider === provider && e.account === 'A' && e.status === 200 && !e.action && (e.tag === 'c4b_x' || e.tag === 'c4b_n')).length
+    out('after_resetA_paused', { activeAfterResetA, a200AfterResetA })
+
+    let lastRefresh = 0
+    await waitFor(
+      async () => {
+        if (nowSec() >= resetB && Date.now() - lastRefresh > 5000) {
+          lastRefresh = Date.now()
+          await refreshUsage(page).catch(() => {})
+        }
+        const log = readServerLog()
+        const xOk = log.some((e) => e.provider === provider && e.account === 'B' && e.status === 200 && e.tag === 'c4b_x')
+        const nOk = log.some((e) => e.provider === provider && e.account === 'B' && e.status === 200 && e.tag === 'c4b_n')
+        return xOk && nOk
+      },
+      160_000,
+      'both X and N continued on B after resetB',
+      1000
+    )
+    await sleep(4000)
+
+    const activeAfterResetB = await getActiveAccount(page)
+    const xSnap = inspectSnapContains('c4b_x', 'B', 'UNIQUE_PROMPT_C4B_X')
+    const nSnap = inspectSnapContains('c4b_n', 'B', 'UNIQUE_PROMPT_C4B_N')
+    summary.details = { resetA, resetB, xShowsB, uiX, activeAfterResetA, a200AfterResetA, activeAfterResetB, xSnap, nSnap }
+    summary.passed =
+      xShowsB &&
+      activeAfterResetA === ACCT.B &&
+      a200AfterResetA === 0 &&
+      activeAfterResetB === ACCT.B &&
+      xSnap.continueCount === 1 &&
+      nSnap.continueCount === 1
+  }
+
+
+
+  else if (caseName === 'case5') {
+    const resetA = nowSec() + 3600
+    const resetB = nowSec() + 7200
+    const resetC = nowSec() + 10800
+    await setPausedAccounts(page, provider, [ACCT.B, ACCT.C])
+    setUsageControl({
+      accounts: {
+        A: { limited: true, usagePct: 100, resetAtSec: resetA },
+        B: { limited: false, usagePct: 5, resetAtSec: resetB },
+        C: { limited: false, usagePct: 5, resetAtSec: resetC }
+      }
+    })
+    await refreshUsage(page)
+    await sleep(800)
+
+    const sidX = await launchChat(page, `[SCEN:plain tag=c5_x] UNIQUE_PROMPT_C5_X stop on A.`)
+    await waitFor(() => readServerLog().find((e) => e.provider === provider && e.account === 'A' && e.status === 429 && e.tag === 'c5_x'), 45_000, 'X hit 429 on A')
+    await sleep(3000)
+
+    await setPausedAccounts(page, provider, [])
+    await refreshUsage(page)
+    await selectAccount(page, ACCT.B)
+
+    await waitFor(() => readServerLog().find((e) => e.provider === provider && e.account === 'B' && e.status === 200 && e.tag === 'c5_x'), 30_000, 'X followed manual B').catch(() => {})
+    await sleep(8000)
+
+    const picked=inspectSnapContains('c5_x','B','UNIQUE_PROMPT_C5_X')
+    const activeAfter=await getActiveAccount(page)
+    const cReqCount=readServerLog().filter(e=>e.provider===provider&&e.method==='POST'&&e.account==='C').length
+    const c11=await checkCase11NoAResetOnBorC(page,resetA)
+    summary.details={picked,activeAfter,cReqCount,c11}
+    summary.passed=picked.continueCount===1&&picked.sameConversation&&activeAfter===ACCT.B&&cReqCount===0&&c11.ok
+  }
+
+
+  else if (caseName === 'case6') {
+    const stateFile = path.join(runDir, 'case6-state.json')
+    if (phase === 1) {
+      const resetA = nowSec() + 3600
+      const resetB = nowSec() + 7200
+      const resetC = nowSec() + 10800
+      setUsageControl({
+        accounts: {
+          A: { limited: false, usagePct: 5, resetAtSec: resetA },
+          B: { limited: false, usagePct: 5, resetAtSec: resetB },
+          C: { limited: true, usagePct: 100, resetAtSec: resetC }
+        }
+      })
+      await refreshUsage(page)
+      await sleep(800)
+
+      const relX = 'rel_c6_x'
+      const sidX = await launchChat(page, `[SCEN:late tag=c6_x hold=${relX}] UNIQUE_PROMPT_C6_X restart before move.`)
+      await waitFor(() => fs.existsSync(path.join(runDir, `started-${relX}`)), 45_000, 'X started on A')
+
+      setUsageControl({
+        accounts: {
+          A: { limited: true, usagePct: 100, resetAtSec: resetA },
+          B: { limited: false, usagePct: 5, resetAtSec: resetB },
+          C: { limited: true, usagePct: 100, resetAtSec: resetC }
+        }
+      })
+      await refreshUsage(page)
+      await launchChat(page, `[SCEN:plain tag=c6_m] Move computer to B.`)
+      await waitFor(() => readServerLog().find((e) => e.provider === provider && e.account === 'B' && e.status === 200 && e.tag === 'c6_m'), 45_000, 'M finished on B')
+
+      setUsageControl({
+        accounts: {
+          A: { limited: true, usagePct: 100, resetAtSec: resetA },
+          B: { limited: true, usagePct: 100, resetAtSec: resetB },
+          C: { limited: true, usagePct: 100, resetAtSec: resetC }
+        }
+      })
+      await waitForUsageReading(page, 100)
+      await sleep(800)
+
+      fs.writeFileSync(path.join(runDir, relX), 'go\n')
+      await waitFor(() => readServerLog().find((e) => e.provider === provider && e.account === 'A' && e.status === 429 && e.tag === 'c6_x'), 45_000, 'X hit 429 on A')
+      await sleep(4000)
+
+      const activeBoot1 = await getActiveAccount(page)
+      const cReqsBoot1 = readServerLog().filter((e) => e.provider === provider && e.account === 'C' && e.tag === 'c6_x').length
+
+      fs.writeFileSync(
+        path.join(runDir, 'between-boots-usage.json'),
+        JSON.stringify(
+          {
+            accounts: {
+              A: { limited: true, usagePct: 100, resetAtSec: resetA },
+              B: { limited: true, usagePct: 100, resetAtSec: resetB },
+              C: { limited: false, usagePct: 5, resetAtSec: resetC }
+            }
+          },
+          null,
+          2
+        )
+      )
+      fs.writeFileSync(stateFile, JSON.stringify({ sidX, resetA, activeBoot1, cReqsBoot1 }, null, 2))
+      summary.details = { sidX, activeBoot1, cReqsBoot1 }
+      summary.passed = activeBoot1 === ACCT.B && cReqsBoot1 === 0
+    } else {
+      const prev = JSON.parse(fs.readFileSync(stateFile, 'utf8'))
+      await refreshUsage(page)
+      await waitFor(() => readServerLog().find((e) => e.provider === provider && e.account === 'C' && e.status === 200 && e.tag === 'c6_x'), 45_000, 'X continued on C after restart')
+      await sleep(8000)
+
+      const activeBoot2 = await getActiveAccount(page)
+      const xSnap = inspectSnapContains('c6_x', 'C', 'UNIQUE_PROMPT_C6_X')
+      const c11 = await checkCase11NoAResetOnBorC(page, prev.resetA)
+      summary.details = { prev, activeBoot2, xSnap, c11 }
+      summary.passed =
+        prev.activeBoot1 === ACCT.B &&
+        prev.cReqsBoot1 === 0 &&
+        activeBoot2 === ACCT.C &&
+        xSnap.continueCount === 1 &&
+        xSnap.sameConversation &&
+        c11.ok
+    }
+  }
+
+
+
+  else if (caseName === 'case7') {
+    const resetA = nowSec() + 3600
+    const resetB = nowSec() + 7200
+    const resetC = nowSec() + 10800
+
+    await setPausedAccounts(page, provider, [ACCT.C])
+    setUsageControl({
+      accounts: {
+        A: { limited: false, usagePct: 5, resetAtSec: resetA },
+        B: { limited: false, usagePct: 5, resetAtSec: resetB },
+        C: { limited: false, usagePct: 5, resetAtSec: resetC }
+      }
+    })
+    await refreshUsage(page)
+    await sleep(800)
+
+    const rel7b = 'rel_c7b'
+    const sid7b = await launchChat(page, `[SCEN:late tag=c7b hold=${rel7b}] UNIQUE_C7B closed chat.`)
+    await waitFor(() => fs.existsSync(path.join(runDir, `started-${rel7b}`)), 45_000, '7b started')
+
+    setUsageControl({
+      accounts: {
+        A: { limited: true, usagePct: 100, resetAtSec: resetA },
+        B: { limited: false, usagePct: 5, resetAtSec: resetB },
+        C: { limited: false, usagePct: 5, resetAtSec: resetC }
+      }
+    })
+    await refreshUsage(page)
+    await launchChat(page, `[SCEN:plain tag=c7b_m] Move to B for 7b.`)
+    await waitFor(() => readServerLog().find((e) => e.provider === provider && e.account === 'B' && e.status === 200 && e.tag === 'c7b_m'), 45_000, '7b M on B')
+
+    setUsageControl({
+      accounts: {
+        A: { limited: true, usagePct: 100, resetAtSec: resetA },
+        B: { limited: true, usagePct: 100, resetAtSec: resetB },
+        C: { limited: false, usagePct: 5, resetAtSec: resetC }
+      }
+    })
+    await refreshUsage(page)
+    fs.writeFileSync(path.join(runDir, rel7b), 'go\n')
+    await waitFor(() => readServerLog().find((e) => e.provider === provider && e.account === 'A' && e.status === 429 && e.tag === 'c7b'), 45_000, '7b hit 429')
+    await sleep(2000)
+
+    await closeChat(page, sid7b)
+    await setPausedAccounts(page, provider, [])
+    await refreshUsage(page)
+    await sleep(8000)
+    const res7b = {
+      activeAfter: await getActiveAccount(page),
+      cReqs: readServerLog().filter((e) => e.provider === provider && e.account === 'C' && e.tag === 'c7b').length
+    }
+    out('res7b', res7b)
+
+    await selectAccount(page, ACCT.A)
+    await setPausedAccounts(page, provider, [ACCT.C])
+    setUsageControl({
+      accounts: {
+        A: { limited: false, usagePct: 5, resetAtSec: resetA },
+        B: { limited: false, usagePct: 5, resetAtSec: resetB },
+        C: { limited: false, usagePct: 5, resetAtSec: resetC }
+      }
+    })
+    await refreshUsage(page)
+    await sleep(800)
+
+    const rel7c = 'rel_c7c'
+    const sid7c = await launchChat(page, `[SCEN:late tag=c7c hold=${rel7c}] UNIQUE_C7C answered chat.`)
+    await waitFor(() => fs.existsSync(path.join(runDir, `started-${rel7c}`)), 45_000, '7c started')
+
+    setUsageControl({
+      accounts: {
+        A: { limited: true, usagePct: 100, resetAtSec: resetA },
+        B: { limited: false, usagePct: 5, resetAtSec: resetB },
+        C: { limited: false, usagePct: 5, resetAtSec: resetC }
+      }
+    })
+    await refreshUsage(page)
+    await launchChat(page, `[SCEN:plain tag=c7c_m] Move to B for 7c.`)
+    await waitFor(() => readServerLog().find((e) => e.provider === provider && e.account === 'B' && e.status === 200 && e.tag === 'c7c_m'), 45_000, '7c M on B')
+
+    setUsageControl({
+      accounts: {
+        A: { limited: true, usagePct: 100, resetAtSec: resetA },
+        B: { limited: true, usagePct: 100, resetAtSec: resetB },
+        C: { limited: false, usagePct: 5, resetAtSec: resetC }
+      }
+    })
+    await refreshUsage(page)
+    fs.writeFileSync(path.join(runDir, rel7c), 'go\n')
+    await waitFor(() => readServerLog().find((e) => e.provider === provider && e.account === 'A' && e.status === 429 && e.tag === 'c7c'), 45_000, '7c hit 429')
+    await sleep(2000)
+
+    await rpc(page, 'agent.send', { id: sid7c, text: `[SCEN:always200 tag=c7c_ans] Person answered here.` }, true)
+    await waitFor(() => readServerLog().find((e) => e.provider === provider && e.status === 200 && e.tag === 'c7c_ans'), 30_000, '7c person reply done')
+    await setPausedAccounts(page, provider, [])
+    await refreshUsage(page)
+    await sleep(8000)
+    const res7c = {
+      activeAfter: await getActiveAccount(page),
+      cReqs: readServerLog().filter((e) => e.provider === provider && e.account === 'C' && (e.tag === 'c7c' || e.tag === 'c7c_ans')).length,
+      continuesAfterReply: readServerLog().filter((e) => e.event === 'input' && e.provider === provider && /^Continue\b/i.test(e.lastUser || '') && (e.scen?.tag === 'c7c' || e.scen?.tag === 'c7c_ans')).length
+    }
+    out('res7c', res7c)
+
+    summary.details = { res7b, res7c }
+    summary.passed =
+      res7b.activeAfter === ACCT.B &&
+      res7b.cReqs === 0 &&
+      res7c.activeAfter === ACCT.B &&
+      res7c.cReqs === 0 &&
+      res7c.continuesAfterReply === 0
+  }
+
+
+
+  else if (caseName === 'case7a') {
+    const resetA = nowSec() + 3600
+    const resetB = nowSec() + 7200
+    const resetC = nowSec() + 10800
+    await setPausedAccounts(page, provider, [ACCT.C])
+    setUsageControl({
+      accounts: {
+        A: { limited: false, usagePct: 5, resetAtSec: resetA },
+        B: { limited: false, usagePct: 5, resetAtSec: resetB },
+        C: { limited: false, usagePct: 5, resetAtSec: resetC }
+      }
+    })
+    await refreshUsage(page)
+    await sleep(800)
+
+    const scen7a = `question tag=c7a`
+    const sid7a = await launchChat(page, `[SCEN:${scen7a}] UNIQUE_C7A helper at work.`)
+    await waitFor(
+      () => readServerLog().find((e) => e.provider === provider && e.tag === 'c7a' && (e.action === 'ask_question' || e.action === 'request_user_input')),
+      45_000,
+      '7a open work'
+    )
+
+    setUsageControl({
+      accounts: {
+        A: { limited: true, usagePct: 100, resetAtSec: resetA },
+        B: { limited: false, usagePct: 5, resetAtSec: resetB },
+        C: { limited: false, usagePct: 5, resetAtSec: resetC }
+      }
+    })
+    await refreshUsage(page)
+    await launchChat(page, `[SCEN:plain tag=c7a_m] Move to B for 7a.`)
+    await waitFor(() => readServerLog().find((e) => e.provider === provider && e.account === 'B' && e.status === 200 && e.tag === 'c7a_m'), 45_000, '7a M on B')
+
+    setUsageControl({
+      accounts: {
+        A: { limited: true, usagePct: 100, resetAtSec: resetA },
+        B: { limited: true, usagePct: 100, resetAtSec: resetB },
+        C: { limited: false, usagePct: 5, resetAtSec: resetC }
+      }
+    })
+    await setPausedAccounts(page, provider, [])
+    await waitForUsageReading(page, 100)
+    await sleep(10_000)
+    const activeAfter = await getActiveAccount(page)
+    const cReqs = readServerLog().filter((e) => e.provider === provider && e.method === 'POST' && e.account === 'C' && e.tag === 'c7a').length
+    const tel = await waitForTelemetryFlush(0, 0, 14_000)
+    const childWorkActive = tel.attempts.filter((a) => a.reason === 'child_work_active' && a.skip_reason === 'child_work_active' && a.outcome === 'skipped')
+    summary.details = { sid7a, activeAfter, cReqs, childWorkActiveCount: childWorkActive.length, tel }
+    summary.passed = activeAfter === ACCT.B && cReqs === 0
+  }
+
+
+
+  else if (['case8','case8free'].includes(caseName)) {
+    const free=caseName==='case8free'
+    const resetA = nowSec() + 3600
+    const resetB = nowSec() + 7200
+    const resetC = nowSec() + 10800
+    setUsageControl({
+      accounts: {
+        A: { limited: false, usagePct: 5, resetAtSec: resetA },
+        B: { limited: false, usagePct: 5, resetAtSec: resetB },
+        C: { limited: !free, usagePct: free?5:100, resetAtSec: resetC }
+      }
+    })
+    await refreshUsage(page)
+    await sleep(800)
+
+    const relX = 'rel_c8_x'
+    const sidX = await launchChat(page, `[SCEN:late tag=c8_x hold=${relX}] UNIQUE_PROMPT_C8_X unknown start in A folder.`)
+    await waitFor(() => fs.existsSync(path.join(runDir, `started-${relX}`)), 45_000, 'X started on A')
+    await sleep(1000)
+    const recAfterLaunch = getRecord(sidX)
+    out('c8_launchedAccount', recAfterLaunch?.launchedAccount)
+
+    await evalRetry(page, async () => {
+      const cur = await window.api.settings.get()
+      const filtered = (cur.__P10__ManagedAccounts || []).filter((a) => a.id !== 'fake-acct-a-dup')
+      await window.api.settings.set({ __P10__ManagedAccounts: filtered })
+    })
+    await sleep(800)
+
+    setUsageControl({
+      accounts: {
+        A: { limited: true, usagePct: 100, usageStatus: 500, resetAtSec: resetA },
+        B: { limited: false, usagePct: 5, resetAtSec: resetB },
+        C: { limited: !free, usagePct: free?5:100, resetAtSec: resetC }
+      }
+    })
+    await refreshUsage(page)
+    await launchChat(page, `[SCEN:plain tag=c8_m] Move to B for case 8.`)
+    await waitFor(() => readServerLog().find((e) => e.provider === '__P10__' && e.account === 'B' && e.status === 200 && e.tag === 'c8_m'), 45_000, 'M finished on B')
+    await sleep(1000)
+
+    setUsageControl({
+      accounts: {
+        A: { limited: true, usagePct: 100, usageStatus: 500, resetAtSec: resetA },
+        B: { limited: true, usagePct: 100, resetAtSec: resetB },
+        C: { limited: !free, usagePct: free?5:100, resetAtSec: resetC }
+      }
+    })
+    await waitForUsageReading(page, 100)
+    await sleep(800)
+
+    const aPostsBefore = readServerLog().filter((e) => e.provider === '__P10__' && e.account === 'A' && e.method === 'POST' && e.tag === 'c8_x').length
+    fs.writeFileSync(path.join(runDir, relX), 'go\n')
+    await waitFor(() => readServerLog().find((e) => e.provider === '__P10__' && e.account === 'A' && e.status === 429 && e.tag === 'c8_x'), 45_000, 'X hit 429 on A')
+    await sleep(12_000)
+
+    const activeAfter = await getActiveAccount(page)
+    const a429Count = readServerLog().filter((e) => e.provider === '__P10__' && e.account === 'A' && e.status === 429 && e.tag === 'c8_x').length
+    const aContinues = readServerLog().filter((e) => e.event === 'input' && e.provider === '__P10__' && e.account === 'A' && e.scen?.tag === 'c8_x' && /^Continue\b/i.test(e.lastUser || '')).length
+    const c11 = await checkCase11NoAResetOnBorC(page, resetA)
+
+    summary.details = {
+      launchedAccount: recAfterLaunch?.launchedAccount,
+      aPostsBefore,
+      a429Count,
+      aContinues,
+      activeAfter,
+      c11
+    }
+    summary.passed =
+      recAfterLaunch?.launchedAccount?.route === 'unknown' &&
+      !recAfterLaunch?.launchedAccount?.accountId &&
+      activeAfter === (free?ACCT.C:ACCT.B) &&
+      (!free||inspectSnapContains('c8_x','C','UNIQUE_PROMPT_C8_X').continueCount===1) &&
+      a429Count === 1 &&
+      aContinues === 0 &&
+      c11.ok
+  }
+
+
+
+  else if (caseName === 'case9') {
+    const resetA = nowSec() + 3600
+    const resetB = nowSec() + 7200
+    const resetC = nowSec() + 10800
+    setUsageControl({
+      accounts: {
+        A: { limited: true, usagePct: 100, resetAtSec: resetA },
+        B: { limited: false, usagePct: 5, resetAtSec: resetB },
+        C: { limited: false, usagePct: 5, resetAtSec: resetC }
+      }
+    })
+    await refreshUsage(page)
+    await sleep(800)
+
+    const tStart = Date.now()
+    const sid = await launchChat(page, `[SCEN:plain tag=c9_s] UNIQUE_PROMPT_C9 normal single chat limit.`)
+    await waitFor(() => readServerLog().find((e) => e.provider === provider && e.account === 'B' && e.status === 200 && e.tag === 'c9_s'), 45_000, 'single chat continued on B')
+    const elapsedMs = Date.now() - tStart
+    await sleep(3000)
+
+    const activeAfter = await getActiveAccount(page)
+    const snap = inspectSnapContains('c9_s', 'B', 'UNIQUE_PROMPT_C9')
+    const c11 = await checkCase11NoAResetOnBorC(page, resetA)
+    const tel = await waitForTelemetryFlush(1, 1, 16_000)
+    const movedAttempts = tel.attempts.filter((a) => a.outcome === 'moved')
+    const startedContinued = tel.continued.filter((c) => c.result === 'turn_started')
+
+    summary.details = { sid, elapsedMs, activeAfter, snap, c11, tel }
+    summary.passed =
+      activeAfter === ACCT.B &&
+      snap.continueCount === 1 &&
+      snap.sameConversation &&
+      c11.ok &&
+      movedAttempts.length === 1 &&
+      startedContinued.length === 1
+  }
+
+
+
+  else if (caseName === 'case10-chain') {
+    const reset = nowSec() + 3600
+
+    const accounts = {}
+    for (const ch of ['A', 'B', 'C', 'D', 'E', 'F']) {
+      accounts[ch] = { limited: true, usagePct: 5, resetAtSec: reset }
+    }
+    setUsageControl({ accounts })
+    await refreshUsage(page)
+    await sleep(800)
+
+    const sid = await launchChat(page, `[SCEN:plain tag=c10ch] Hit chain limit across 6 accounts.`)
+
+    await waitFor(() => readServerLog().find((e) => e.provider === provider && e.account === 'F' && e.status === 429 && e.tag === 'c10ch'), 90_000, 'F hit 429 at chain=5')
+    await sleep(6000)
+
+    const tel = await waitForTelemetryFlush(6, 5, 48_000)
+    const chainLimit = tel.attempts.filter((a) => a.reason === 'chain_limit' && a.skip_reason === 'chain_limit' && a.outcome === 'skipped')
+    const activeAfter = await getActiveAccount(page)
+    summary.details = { sid, activeAfter, chainLimitCount: chainLimit.length, tel }
+    summary.passed = chainLimit.length === 1
+  }
+
+
+
+  else if (caseName === 'case10-person') {
+    const resetA = nowSec() + 3600
+    const resetB = nowSec() + 7200
+    const resetC = nowSec() + 10800
+    setUsageControl({
+      accounts: {
+        A: { limited: true, usagePct: 100, resetAtSec: resetA },
+        B: { limited: true, usagePct: 100, resetAtSec: resetB },
+        C: { limited: false, usagePct: 5, resetAtSec: resetC }
+      }
+    })
+    await refreshUsage(page)
+    await sleep(800)
+
+    const sid = await launchChat(page, `[SCEN:plain tag=c10p] Stop on A before manual B pick.`)
+    await waitFor(() => readServerLog().find((e) => e.provider === provider && e.account === 'A' && e.status === 429 && e.tag === 'c10p'), 45_000, 'A hit 429')
+    await sleep(2500)
+
+    await selectAccount(page, ACCT.B)
+    await sleep(800)
+    await evalRetry(page, () => window.api.settings.set({ automaticAccountSwitching: true }))
+    await refreshUsage(page)
+    await sleep(8000)
+
+    const tel = await waitForTelemetryFlush(1, 0, 20_000)
+    const person = tel.attempts.filter((a) => a.reason === 'person_or_newer_work' && a.outcome === 'superseded')
+    const activeAfter = await getActiveAccount(page)
+    const cPostReqs = readServerLog().filter((e) => e.provider === provider && e.method === 'POST' && e.account === 'C').length
+    summary.details = { sid, activeAfter, cPostReqs, personCount: person.length, tel }
+    summary.passed = activeAfter === ACCT.B && cPostReqs === 0 && person.length === 1
+  }
+
+
+
+  else if (caseName === 'case10-asleep') {
+    const resetA = nowSec() + 3600
+    const resetB = nowSec() + 7200
+    const resetC = nowSec() + 10800
+    setUsageControl({
+      accounts: {
+        A: { limited: true, usagePct: 100, resetAtSec: resetA },
+        B: { limited: false, usagePct: 5, resetAtSec: resetB },
+        C: { limited: false, usagePct: 5, resetAtSec: resetC }
+      }
+    })
+    await refreshUsage(page)
+    await sleep(800)
+
+    const sid = await launchChat(page, `[SCEN:plain tag=c10sl] Workspace asleep not_eligible check.`)
+    await waitFor(() => readServerLog().find((e) => e.provider === provider && e.account === 'A' && e.status === 429 && e.tag === 'c10sl'), 45_000, 'A hit 429')
+    await sleep(1500)
+
+    const sleepRes = await rpc(page, 'worktree.sleep', { worktree: `path:${repoDir}`, markChatsAsleep: true }).catch((e) => ({ error: String(e) }))
+    out('sleepRes', sleepRes)
+    await evalRetry(page, () => window.api.settings.set({ automaticAccountSwitching: true }))
+    await refreshUsage(page)
+    await sleep(8000)
+
+    const tel = await waitForTelemetryFlush(1, 0, 20_000)
+    const notEligible = tel.attempts.filter((a) => a.reason === 'not_eligible' && a.skip_reason === 'not_eligible' && a.outcome === 'skipped')
+    const activeAfter = await getActiveAccount(page)
+    summary.details = { sid, sleepRes, activeAfter, notEligibleCount: notEligible.length, tel }
+    summary.passed = activeAfter === ACCT.A && notEligible.length === 1
+  }
+
+
+
+  else if (caseName === 'case10-source-unknown') {
+    const stateFile = path.join(runDir, 'c10su-state.json')
+    if (phase === 1) {
+      const resetA = nowSec() + 3600
+      const resetB = nowSec() + 7200
+      const resetC = nowSec() + 10800
+
+      setUsageControl({
+        accounts: {
+          A: { limited: true, usagePct: 100, resetAtSec: resetA },
+          B: { limited: true, usagePct: 100, resetAtSec: resetB },
+          C: { limited: true, usagePct: 100, resetAtSec: resetC }
+        }
+      })
+      await refreshUsage(page)
+      await sleep(800)
+
+      const sid = await launchChat(page, `[SCEN:plain tag=c10su] Source unknown telemetry check.`)
+      await waitFor(() => readServerLog().find((e) => e.provider === provider && e.account === 'A' && e.status === 429 && e.tag === 'c10su'), 45_000, 'A hit 429')
+      await sleep(3000)
+
+      fs.writeFileSync(
+        path.join(runDir, 'between-boots-usage.json'),
+        JSON.stringify(
+          {
+            accounts: {
+              A: { limited: true, usagePct: 100, resetAtSec: resetA },
+              B: { limited: false, usagePct: 5, resetAtSec: resetB },
+              C: { limited: false, usagePct: 5, resetAtSec: resetC }
+            }
+          },
+          null,
+          2
+        )
+      )
+      fs.writeFileSync(
+        path.join(runDir, 'between-boots.mjs'),
+        `import fs from 'node:fs'
+import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+const runDir = process.argv[2]
+const st = JSON.parse(fs.readFileSync(path.join(runDir, 'c10su-state.json'), 'utf8'))
+const ud = path.join(runDir, 'userData')
+const db = new DatabaseSync(path.join(ud, 'agent-session-domain.db'))
+const row = db.prepare('SELECT record_json FROM agent_session_records WHERE session_id = ?').get(st.sid)
+if (row) {
+  const rec = JSON.parse(row.record_json)
+  if (rec.launchedAccount) {
+    rec.launchedAccount.fence = (rec.launchedAccount.fence ?? 1) + 5
+    rec.launchedAccount.route = 'unknown'
+    delete rec.launchedAccount.accountId
+  }
+  db.prepare('UPDATE agent_session_records SET record_json = ? WHERE session_id = ?').run(JSON.stringify(rec), st.sid)
+}
+const info = db.prepare('UPDATE journal_items SET launch_account_json = NULL WHERE session_id = ?').run(st.sid)
+db.close()
+
+fs.writeFileSync(path.join(runDir, 'telemetry.jsonl'), '')
+console.log('PATCHED_SOURCE_UNKNOWN', st.sid, 'journalChanges=' + info.changes)
+`
+      )
+      fs.writeFileSync(stateFile, JSON.stringify({ sid, provider }, null, 2))
+      summary.details = { sid }
+      summary.passed = true
+    } else {
+      const prev = JSON.parse(fs.readFileSync(stateFile, 'utf8'))
+      await rpc(page, 'agentSession.reveal', { sessionId: prev.sid }).catch(() => {})
+      await refreshUsage(page)
+      await sleep(10_000)
+      const tel = await waitForTelemetryFlush(1, 0, 20_000)
+      const srcUnk = tel.attempts.filter((a) => a.reason === 'source_unknown' && a.skip_reason === 'source_unknown' && a.outcome === 'skipped')
+      const activeAfter = await getActiveAccount(page)
+      summary.details = { prev, activeAfter, sourceUnknownCount: srcUnk.length, tel }
+      summary.passed = activeAfter === ACCT.A && srcUnk.length === 1
+    }
+  }
+
+  else {
+    throw new Error(`Unknown case: ${caseName}`)
+  }
+
+  fs.writeFileSync(resultPath, JSON.stringify(summary, null, 2))
+  out('RESULT', summary)
+  if (!summary.passed) process.exitCode = 1
+}
+
+try {
+  await runCase()
+} catch (err) {
+  out('ERROR', err?.stack || String(err))
+  fs.writeFileSync(resultPath, JSON.stringify({ caseName, provider, phase, passed: false, error: err?.stack || String(err) }, null, 2))
+  process.exitCode = 1
+} finally {
+  try {
+    await browser.close()
+  } catch {}
+}

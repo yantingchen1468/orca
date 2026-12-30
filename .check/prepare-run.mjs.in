@@ -1,0 +1,440 @@
+#!/usr/bin/env node
+
+
+
+import { execFileSync } from 'node:child_process'
+import { chmodSync, existsSync, lstatSync, mkdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+
+const positional = []
+let accountCount = 3
+let usageRelay = true
+let telemetryOn = true
+let autoSwitchOff = false
+let autoContinueOff = false
+let nativeChatOn = true
+let dup__P12__A = false
+
+for (let i = 2; i < process.argv.length; i += 1) {
+  const a = process.argv[i]
+  if (a === '--accounts') accountCount = Number(process.argv[++i] || 3)
+  else if (a === '--no-usage-relay') usageRelay = false
+  else if (a === '--usage-relay') usageRelay = true
+  else if (a === '--telemetry-on') telemetryOn = true
+  else if (a === '--no-telemetry') telemetryOn = false
+  else if (a === '--auto-switch-off') autoSwitchOff = true
+  else if (a === '--auto-continue-off') autoContinueOff = true
+  else if (a === '--native-chat-on') nativeChatOn = true
+  else if (a === '--dup-__P10__-a') dup__P12__A = true
+  else positional.push(a)
+}
+
+const [runDirArg, portArg, __P10__BinArg, __P00__BinArg, worktreeArg] = positional
+if (!runDirArg || !portArg) {
+  console.error('Usage: node prepare-run.mjs <runDir> <mockPort> <__P10__Bin> <__P00__Bin> [worktree] [options]')
+  process.exit(2)
+}
+
+const runDir = resolve(runDirArg)
+const mockPort = Number(portArg)
+const __P10__Bin = __P10__BinArg ? resolve(__P10__BinArg) : ''
+const __P00__Bin = __P00__BinArg ? resolve(__P00__BinArg) : ''
+const worktreeDir = worktreeArg ? resolve(worktreeArg) : ''
+
+if (existsSync(join(runDir, 'userData'))) {
+  throw new Error(`Refusing to reuse existing runDir: ${runDir}`)
+}
+
+const homeDir = join(runDir, 'home')
+const userData = join(runDir, 'userData')
+const repoDir = join(runDir, 'repo')
+const binDir = join(runDir, 'bin')
+const wsDir = join(runDir, 'workspaces')
+const tmpDir = join(runDir, 'tmp')
+
+mkdirSync(runDir, { recursive: true })
+const realRunDir = realpathSync(runDir)
+for (const d of [
+  homeDir,
+  join(homeDir, '.__P10__'),
+  join(homeDir, '.__P00__'),
+  join(homeDir, '.config'),
+  join(homeDir, '.local', 'share'),
+  join(homeDir, '.local', 'state'),
+  join(homeDir, '.cache'),
+  userData,
+  repoDir,
+  binDir,
+  wsDir,
+  tmpDir
+]) {
+  if (existsSync(d) && lstatSync(d).isSymbolicLink()) {
+    throw new Error(`Refusing to write through symlink: ${d}`)
+  }
+  mkdirSync(d, { recursive: true })
+  const realD = realpathSync(d)
+  if (realD !== realRunDir && !realD.startsWith(`${realRunDir}/`)) {
+    throw new Error(`Refusing to write outside runDir: ${d} -> ${realD}`)
+  }
+}
+
+writeFileSync(
+  join(runDir, 'hold-wait.mjs'),
+  `import fs from 'node:fs'
+const [releaseFile, startedFile] = process.argv.slice(2)
+if (startedFile) fs.writeFileSync(startedFile, String(process.pid) + '\\n')
+console.log('HOLD_WAIT_STARTED pid=' + process.pid)
+const deadline = Date.now() + 90_000
+const tick = () => {
+  if (fs.existsSync(releaseFile) || Date.now() > deadline) {
+    console.log('HOLD_WAIT_RELEASED exists=' + fs.existsSync(releaseFile))
+    process.exit(0)
+  }
+  setTimeout(tick, 120)
+}
+tick()
+`
+)
+
+writeFileSync(
+  join(runDir, 'quick-done.mjs'),
+  `import fs from 'node:fs'
+const [doneFile] = process.argv.slice(2)
+setTimeout(() => {
+  if (doneFile) fs.writeFileSync(doneFile, String(process.pid) + '\\n')
+  console.log('QUICK_DONE pid=' + process.pid)
+  process.exit(0)
+}, 400)
+`
+)
+
+if (__P10__Bin && existsSync(__P10__Bin)) {
+  symlinkSync(__P10__Bin, join(binDir, '__P10__'))
+}
+
+if (worktreeDir && existsSync(join(worktreeDir, 'out', 'cli', 'index.js'))) {
+  const cliJs = join(worktreeDir, 'out', 'cli', 'index.js')
+  for (const name of ['__P70__', '__P70__-dev']) {
+    const w = join(binDir, name)
+    writeFileSync(w, `#!/usr/bin/env bash\nexec "${process.execPath}" "${cliJs}" "$@"\n`)
+    chmodSync(w, 0o755)
+  }
+}
+
+if (__P00__Bin && existsSync(__P00__Bin)) {
+  const __P00__RealDir = join(binDir, '.__P00__-real')
+  mkdirSync(__P00__RealDir, { recursive: true })
+  const __P00__RealLink = join(__P00__RealDir, '__P00__')
+  symlinkSync(__P00__Bin, __P00__RealLink)
+  const __P00__Wrapper = join(binDir, '__P00__')
+  writeFileSync(
+    __P00__Wrapper,
+    `#!/usr/bin/env bash
+export __P21___BASE_URL="http://127.0.0.1:${mockPort}"
+export __P01___CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+export DISABLE_AUTOUPDATER=1
+exec -a __P00__ "${__P00__RealLink}" "$@"
+`
+  )
+  chmodSync(__P00__Wrapper, 0o755)
+}
+
+if (usageRelay || telemetryOn) {
+  execFileSync(
+    'openssl',
+    [
+      'req',
+      '-x509',
+      '-newkey',
+      'rsa:2048',
+      '-nodes',
+      '-days',
+      '2',
+      '-keyout',
+      join(tmpDir, 'usage-proxy.key'),
+      '-out',
+      join(tmpDir, 'usage-proxy.crt'),
+      '-subj',
+      '/CN=qa-local-relay',
+      '-addext',
+      'subjectAltName=DNS:api.__P20__.com,DNS:__P50__.com,DNS:us.i.__P40__.com'
+    ],
+    { stdio: 'ignore' }
+  )
+}
+
+writeFileSync(
+  join(repoDir, 'README.md'),
+  '# QA Synthetic Repo\n\nThrowaway repository for a continuation test.\n'
+)
+execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: repoDir })
+execFileSync('git', ['config', 'user.name', 'QA Test User'], { cwd: repoDir })
+execFileSync('git', ['config', 'user.email', 'qa-test@example.invalid'], { cwd: repoDir })
+execFileSync('git', ['add', 'README.md'], { cwd: repoDir })
+execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: repoDir })
+
+function makeFake__P12__Jwt(email, sub, provId) {
+  const b64u = (obj) => Buffer.from(JSON.stringify(obj)).toString('base64url')
+  const now = Math.floor(Date.now() / 1000)
+  const header = { alg: 'none', typ: 'JWT' }
+  const payload = {
+    email,
+    email_verified: true,
+    sub,
+    iat: now - 60,
+    exp: now + 30 * 86400,
+    'https://api.__P30__.com/auth': {
+      __P50___account_id: provId,
+      __P50___plan_type: 'plus',
+      __P50___user_id: sub,
+      user_id: sub
+    },
+    'https://api.__P30__.com/profile': { email, email_verified: true }
+  }
+  return `${b64u(header)}.${b64u(payload)}.qa_fake_sig`
+}
+
+const __P10__ConfigToml = `model = "__P80__"
+model_provider = "mock"
+__P50___base_url = "http://127.0.0.1:${mockPort}/backend-api"
+approval_policy = "never"
+sandbox_mode = "danger-full-access"
+
+[features]
+apps = false
+
+[model_providers.mock]
+name = "Mock"
+base_url = "http://127.0.0.1:${mockPort}/v1"
+env_key = "MOCK___P31___KEY"
+wire_api = "responses"
+supports_websockets = false
+env_http_headers = { "x-qa-__P10__-home" = "__P11___HOME" }
+
+[projects.${JSON.stringify(repoDir)}]
+trust_level = "trusted"
+`
+writeFileSync(join(homeDir, '.__P10__', 'config.toml'), __P10__ConfigToml)
+
+const nowMs = Date.now()
+const __P10__Defs = [
+  { id: 'fake-acct-a', email: 'fake-a@example.invalid', provId: 'acct_fake_a', label: 'Fake A' },
+  { id: 'fake-acct-b', email: 'fake-b@example.invalid', provId: 'acct_fake_b', label: 'Fake B' },
+  { id: 'fake-acct-c', email: 'fake-c@example.invalid', provId: 'acct_fake_c', label: 'Fake C' },
+  { id: 'fake-acct-d', email: 'fake-d@example.invalid', provId: 'acct_fake_d', label: 'Fake D' },
+  { id: 'fake-acct-e', email: 'fake-e@example.invalid', provId: 'acct_fake_e', label: 'Fake E' },
+  { id: 'fake-acct-f', email: 'fake-f@example.invalid', provId: 'acct_fake_f', label: 'Fake F' }
+].slice(0, accountCount)
+
+const __P10__ManagedAccounts = __P10__Defs.map(({ id, email, provId, label }, i) => {
+  const managedHomePath = join(userData, '__P10__-accounts', id, 'home')
+  mkdirSync(managedHomePath, { recursive: true })
+  writeFileSync(join(managedHomePath, '.__P70__-managed-home'), `${id}\n`)
+  const jwt = makeFake__P12__Jwt(email, `user_${id}`, provId)
+  const auth = {
+    auth_mode: '__P50__',
+    __P31___API_KEY: null,
+    tokens: {
+      id_token: jwt,
+      access_token: jwt,
+      refresh_token: `fake-refresh-${id}`,
+      account_id: provId
+    },
+    last_refresh: new Date().toISOString()
+  }
+  writeFileSync(join(managedHomePath, 'auth.json'), JSON.stringify(auth, null, 2), { mode: 0o600 })
+  writeFileSync(join(managedHomePath, 'config.toml'), __P10__ConfigToml)
+  return {
+    id,
+    email,
+    displayName: label,
+    managedHomePath,
+    managedHomeRuntime: 'host',
+    providerAccountId: provId,
+    workspaceAccountId: provId,
+    workspaceLabel: 'Plus',
+    __P50__User: { id: `user_${id}` },
+    createdAt: nowMs - 120_000 + i,
+    updatedAt: nowMs - 120_000 + i,
+    lastAuthenticatedAt: nowMs - 120_000 + i
+  }
+})
+
+if (dup__P12__A && __P10__ManagedAccounts[0]) {
+
+  __P10__ManagedAccounts.push({
+    ...__P10__ManagedAccounts[0],
+    id: 'fake-acct-a-dup',
+    displayName: 'Fake A Dup',
+    createdAt: nowMs - 119_000,
+    updatedAt: nowMs - 119_000,
+    lastAuthenticatedAt: nowMs - 119_000
+  })
+}
+
+const __P00__BaseSettings = {
+  skipDangerousModePermissionPrompt: true,
+  permissions: { defaultMode: 'bypassPermissions' }
+}
+writeFileSync(join(homeDir, '.__P00__', 'settings.json'), JSON.stringify(__P00__BaseSettings, null, 2))
+writeFileSync(
+  join(homeDir, '.__P00__.json'),
+  JSON.stringify(
+    {
+      hasCompletedOnboarding: true,
+      bypassPermissionsModeAccepted: true,
+      projects: {
+        [repoDir]: {
+          allowedTools: [],
+          hasTrustDialogAccepted: true,
+          hasCompletedProjectOnboarding: true
+        }
+      }
+    },
+    null,
+    2
+  )
+)
+
+const __P00__Defs = [
+  { tag: 'a', id: 'qa-__P00__-a', email: 'qa-a@example.invalid', label: 'Fake __P02__ A' },
+  { tag: 'b', id: 'qa-__P00__-b', email: 'qa-b@example.invalid', label: 'Fake __P02__ B' },
+  { tag: 'c', id: 'qa-__P00__-c', email: 'qa-c@example.invalid', label: 'Fake __P02__ C' },
+  { tag: 'd', id: 'qa-__P00__-d', email: 'qa-d@example.invalid', label: 'Fake __P02__ D' },
+  { tag: 'e', id: 'qa-__P00__-e', email: 'qa-e@example.invalid', label: 'Fake __P02__ E' },
+  { tag: 'f', id: 'qa-__P00__-f', email: 'qa-f@example.invalid', label: 'Fake __P02__ F' }
+].slice(0, accountCount)
+
+const __P00__ManagedAccounts = __P00__Defs.map(({ tag, id, email, label }, i) => {
+  const profileHome = join(userData, '__P00__-profiles', id, 'home')
+  mkdirSync(profileHome, { recursive: true, mode: 0o700 })
+  const hexTag = Buffer.from(`qa-${tag}`).toString('hex').padStart(12, '0').slice(-12)
+  const accountUuid = `00000000-0000-4000-8000-${hexTag}`
+  const orgUuid = `00000000-0000-4000-9000-${hexTag}`
+  writeFileSync(
+    join(profileHome, '.credentials.json'),
+    JSON.stringify(
+      {
+        __P00__AiOauth: {
+          accessToken: `sk-ant-oat01-qa-fake-oauth-${tag}`,
+          refreshToken: `sk-ant-ort01-qa-fake-refresh-${tag}`,
+          expiresAt: Date.now() + 30 * 24 * 3600 * 1000,
+          scopes: ['user:inference', 'user:profile', 'user:sessions:__P00___code'],
+          subscriptionType: 'max',
+          rateLimitTier: 'default___P00___max_20x'
+        }
+      },
+      null,
+      2
+    ),
+    { mode: 0o600 }
+  )
+  writeFileSync(
+    join(profileHome, '.__P00__.json'),
+    JSON.stringify(
+      {
+        oauthAccount: {
+          accountUuid,
+          emailAddress: email,
+          organizationUuid: orgUuid,
+          organizationName: `QA ${tag.toUpperCase()}`,
+          organizationRole: 'admin',
+          billingType: 'stripe_subscription',
+          displayName: label
+        },
+        hasCompletedOnboarding: true,
+        bypassPermissionsModeAccepted: true,
+        projects: {
+          [repoDir]: {
+            allowedTools: [],
+            hasTrustDialogAccepted: true,
+            hasCompletedProjectOnboarding: true
+          }
+        }
+      },
+      null,
+      2
+    )
+  )
+  writeFileSync(join(profileHome, 'settings.json'), JSON.stringify(__P00__BaseSettings, null, 2))
+  return {
+    id,
+    email,
+    displayName: label,
+    managedAuthPath: '',
+    managedAuthRuntime: 'host',
+    authMethod: 'subscription-oauth',
+    organizationUuid: orgUuid,
+    organizationName: `QA ${tag.toUpperCase()}`,
+    createdAt: nowMs - 120_000 + i,
+    updatedAt: nowMs - 120_000 + i,
+    lastAuthenticatedAt: nowMs - 120_000 + i
+  }
+})
+
+const SAMPLED_INSTALL_ID = '00000000-0000-4000-8000-000000000009'
+
+const settings = {
+  workspaceDir: wsDir,
+  agentStatusHooksEnabled: true,
+  __P00__OAuthUsageEnabled: usageRelay,
+  __P10__ShareHistoryAcrossAccounts: true,
+  automaticAccountSwitching: !autoSwitchOff,
+  nativeChatAutoContinueAfterUsageLimit: !autoContinueOff,
+  nativeChatAutoContinueAfterUsageLimitDefaultedOn: true,
+  nativeChatInheritShellEnvironment: false,
+  nativeChatProviders: { __P00__: nativeChatOn, __P10__: nativeChatOn, __P60__: false },
+  botsEnabled: true,
+  telemetry: {
+    optedIn: telemetryOn,
+    installId: telemetryOn ? SAMPLED_INSTALL_ID : '00000000-0000-4000-8000-000000000000',
+    existedBeforeTelemetryRelease: false
+  },
+  automaticAccountSwitchFloors: {
+    __P10__: nowMs - 60_000,
+    __P00__: nowMs - 60_000,
+    __P60__: nowMs - 60_000
+  },
+  __P10__ManagedAccounts,
+  active__P12__ManagedAccountId: __P10__ManagedAccounts[0]?.id ?? null,
+  active__P12__ManagedAccountIdsByRuntime: { host: __P10__ManagedAccounts[0]?.id ?? null, wsl: {} },
+  __P00__ManagedAccounts,
+  active__P02__ManagedAccountId: __P00__ManagedAccounts[0]?.id ?? null,
+  active__P02__ManagedAccountIdsByRuntime: { host: __P00__ManagedAccounts[0]?.id ?? null, wsl: {} },
+  providerAccountOrder: {
+    __P10__: __P10__ManagedAccounts.filter((a) => a.id !== 'fake-acct-a-dup').map((a) => a.id),
+    __P00__: __P00__ManagedAccounts.map((a) => a.id)
+  }
+}
+
+const __P70__Data = {
+  settings,
+  onboarding: { flowVersion: 4, closedAt: 1, outcome: 'completed', lastCompletedStep: 5 },
+  ui: {
+    contextualToursAutoEligible: false,
+    usagePercentageDisplayChangeNoticeDismissed: true
+  }
+}
+
+writeFileSync(join(userData, '__P70__-data.json'), JSON.stringify(__P70__Data, null, 2))
+writeFileSync(join(userData, 'settings.json'), JSON.stringify(settings, null, 2))
+
+console.log(
+  JSON.stringify(
+    {
+      runDir,
+      homeDir,
+      userData,
+      repoDir,
+      binDir,
+      tmpDir,
+      mockPort,
+      accountCount,
+      dup__P12__A,
+      telemetryOn,
+      autoSwitchOff
+    },
+    null,
+    2
+  )
+)

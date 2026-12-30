@@ -1,0 +1,23 @@
+set -eu
+h=$1
+shift
+group=12
+test "$(id -g)" != "$group"
+run_as(){ sudo -u "$USER" -g "#$group" env HOME="$HOME" PATH="$PATH" USER="$USER" "$@"; }
+test "$(run_as id -g)" = "$group"
+anchor=com.apple/continuation-local
+function restore_filter(){
+ sudo pfctl -a "$anchor" -F rules >/dev/null 2>&1
+}
+trap restore_filter EXIT
+echo "block return out quick on ! lo0 proto { tcp udp } from any to any group $group" | sudo pfctl -a "$anchor" -f - >/dev/null 2>&1
+sudo pfctl -E >/dev/null 2>&1 || true
+sudo pfctl -s info 2>/dev/null | grep -q 'Status: Enabled'
+run_as node -e '
+ const net=require("net")
+ const s=net.createServer(c=>c.end()).listen(0,"127.0.0.1",()=>{
+   net.connect(s.address().port,"127.0.0.1").on("end",()=>s.close()).resume()
+ })
+ net.connect(443,"192.0.2.1").on("connect",()=>process.exit(3)).on("error",e=>{if(!["EPERM","EACCES","ECONNREFUSED"].includes(e.code))process.exit(4)}).setTimeout(2500,()=>process.exit(5))'
+echo verified >>"$h/proof/filter"
+run_as bash "$h/suite.sh" "$@"

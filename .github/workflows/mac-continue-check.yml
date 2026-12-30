@@ -1,0 +1,75 @@
+name: Mac continuation check
+on:
+  push:
+    branches: [check/mac-continue-1e445]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: macos-15
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        lane: [0, 1]
+    env:
+      CANDIDATE: 45ba66b195e25d46f3db9b0f4f7ef2e327c55097
+      BASE: 228c87a253b61ec8a7bfe5daa49c6dd2bad7cd0a
+      LANE: ${{ matrix.lane }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 5
+          persist-credentials: false
+          show-progress: false
+      - name: Select source
+        run: |
+          H="$RUNNER_TEMP/cases"
+          echo "H=$H" >>"$GITHUB_ENV"
+          cp -R .check "$H"
+          mkdir -p "$H/proof" "$H/tools"
+          git checkout -q --detach "$CANDIDATE"
+          git merge-base --is-ancestor ce5148779022ed978fe5ecfa08c76d849872a583 HEAD
+          python3 "$H/render.py" "$LANE"
+          cp "$H/tools.json" "$H/tools/package.json"
+      - uses: ./.github/actions/install-node-dependencies
+        with:
+          native-runtime: electron
+          cache-pnpm-store: 'false'
+          persist-native-cache: 'false'
+      - name: Prepare runtime
+        run: |
+          node config/scripts/electron-installation/platform-layout/install-electron-package-binary.mjs >"$H/runtime" 2>&1
+          npm install --prefix "$H/tools" --no-fund --no-audit >"$H/install" 2>&1
+          for bin in "$H/tools/node_modules/.bin/"*;do
+            "$bin" --version 2>/dev/null | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' >>"$H/proof/versions"
+          done
+          test -x node_modules/electron/dist/Electron.app/Contents/MacOS/Electron
+      - name: Build candidate
+        run: bash "$H/build.sh" "$H" "$CANDIDATE"
+      - name: Check isolation
+        run: |
+          echo '(version 1) (allow default) (deny network-outbound (remote ip "*:*")) (allow network-outbound (remote ip "localhost:*"))' >"$H/local.sb"
+          sandbox-exec -f "$H/local.sb" node -e '
+          const net=require("net");
+          const s=net.createServer(c=>c.end()).listen(0,"127.0.0.1",()=>{
+            net.connect(s.address().port,"127.0.0.1").on("end",()=>s.close()).resume()
+          })
+          net.connect(443,"192.0.2.1").on("connect",()=>process.exit(3)).on("error",e=>{if(!["EPERM","EACCES"].includes(e.code))process.exit(4)}).setTimeout(2500,()=>process.exit(5))'
+          echo verified >"$H/proof/isolation"
+      - name: Check candidate
+        run: |
+          more=""
+          if [[ $LANE == 1 ]];then more="case8a case8b case8free";fi
+          bash "$H/isolated.sh" "$H" candidate "$(cat "$H/provider")" case9 case1a case1b case2 case3 mail case5 case6 case7 case7a helper $more case10-person case10-asleep case10-chain case4a case4b
+      - name: Check control
+        run: |
+          bash "$H/build.sh" "$H" "$BASE"
+          bash "$H/isolated.sh" "$H" baseline "$(cat "$H/provider")" ctrl1a ctrl1b
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: observations-${{ matrix.lane }}
+          path: ${{ runner.temp }}/cases/proof
+          retention-days: 1
