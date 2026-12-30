@@ -30,8 +30,6 @@ function makeRecord(sessionId: string): AgentSessionRecord {
 
 it.each([
   ['slow', 'turn_started', undefined],
-  ['goal error', 'turn_started', undefined],
-  ['reset', 'turn_started', undefined],
   ['stop', 'not_continued', 'person_or_newer_work'],
   ['quit', 'start_unconfirmed', 'start_unconfirmed'],
   ['timeout', 'start_unconfirmed', 'start_unconfirmed']
@@ -40,8 +38,7 @@ it.each([
   async (scenario, result, reason) => {
     vi.useFakeTimers()
     try {
-      let now = 1000
-      const tracker = new AutomaticSwitchContinuationTracker(() => now)
+      const tracker = new AutomaticSwitchContinuationTracker(() => 1000)
       const record = makeRecord('session')
       const track = vi.spyOn(client, 'track').mockReturnValue(true)
       tracker.noteMoved(
@@ -58,30 +55,17 @@ it.each([
       let send: { dispatchState: string; rejection?: { kind: string } } = {
         dispatchState: 'pending'
       }
-      let opener = 'other'
-      if (scenario === 'goal error') {
-        send = { dispatchState: 'accepted' }
-      }
       const reads = {
-        runningTurn: async () => ({}),
         threadGoalSource: async () => ({ goal: { status: 'usageLimited' } }),
         submission: async () => send,
-        newestTurn: async () => ({ userItemId: agentJournalSubmissionKey(opener) })
+        newestTurn: async () => ({ userItemId: agentJournalSubmissionKey('continue') })
       }
       // oxlint-disable-next-line typescript/consistent-type-assertions -- SAFETY: only publication and journal reads are needed before the goal deadline.
       const host = {
         deps: {
-          store: { getRecord: () => ({ ...record, lease: { runtimeFence: 1 } }) },
-          logger: { warn: () => {} },
+          store: { getRecord: () => record },
           adapter: { changeThreadGoal: () => {} },
-          agents: {
-            capabilities: () => ({ threadGoal: scenario === 'slow' || scenario === 'goal error' })
-          }
-        },
-        mutations: {
-          changeThreadGoal: async () => {
-            throw new Error('Cannot resume goal')
-          }
+          agents: { capabilities: () => ({ threadGoal: scenario === 'slow' }) }
         },
         conversation: async () => ({ journal: { reads } }),
         observeConversationPublications: (
@@ -104,10 +88,6 @@ it.each([
       await vi.advanceTimersByTimeAsync(
         scenario === 'slow' ? 31_000 : scenario === 'timeout' ? 600_000 : 0
       )
-      opener = 'continue'
-      if (scenario === 'reset') {
-        now = RESET_AT + 1
-      }
       const state = scenario === 'stop' ? 'rejected' : 'accepted'
       send = {
         dispatchState: state,

@@ -9,6 +9,7 @@ const events=()=>ctx.readJsonl(ctx.serverLogPath).filter(e=>e.provider==='@1_low
 const inputs=()=>events().filter(e=>e.event==='input'&&e.lastUser?.startsWith('Continue where'))
 const reported=()=>ctx.readJsonl(file('userData/switch-events.jsonl')).filter(e=>e.surface==='chat')
 const log=(label,val)=>ctx.log(mode+' '+phase+' '+label,val)
+setTimeout(()=>{log('diagnostic','driver deadline');process.exit(2)},85000).unref()
 const rows=id=>ctx.queryDb(file('userData/agent-session-domain.db'),`select a.payload_json,a.admission_body_json,i.payload_json as item from journal_submission_attempts a left join journal_items i on i.session_id=a.session_id and i.epoch=a.epoch and i.item_id=a.item_id where a.session_id=? order by a.ordinal`,[id]).filter(r=>r.payload_json).map(r=>{
  const a=JSON.parse(r.payload_json),b=JSON.parse(r.admission_body_json??'null')??JSON.parse(r.item??'null')?.body
  return {origin:a.origin,state:a.dispatchState,tracked:a.handoverRecorded===true,handed:a.handedOverAt!==undefined,reason:a.rejection?.kind,text:b?.blocks?.[0]?.text}

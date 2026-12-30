@@ -9,7 +9,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 45
     env:
-      SOURCE_HEAD: 99ad141d58c30ee620fab5e1c7dc624a79c7ca2d
+      SOURCE_HEAD: 28b32381165c716273210480697a8fe84526d0b2
       RAYON_NUM_THREADS: 2
       GOMAXPROCS: 2
     steps:
@@ -41,7 +41,7 @@ jobs:
           trap 'sudo pfctl -d 2>/dev/null || true' EXIT
           if nc -z -G 2 1.1.1.1 443; then exit 1; fi
           result=0
-          for channel in normal; do
+          for channel in normal before after exit long; do
             sudo pfctl -e 2>/dev/null || sudo pfctl -s info 2>/dev/null | grep -q Enabled
             if nc -z -G 2 1.1.1.1 443; then exit 1; fi
             dir="$RUNNER_TEMP/session-$channel"
