@@ -261,7 +261,7 @@ async function launchChat(page, text, prov = provider, presentation = 'backgroun
     surface: 'chat',
     target: { kind: 'existing', worktree },
     prompt: { text, delivery: 'submit' },
-    ...(prov==='__P10__' && text.includes('tag=c7a]') ? {sessionOptions:{mode:'plan'}}:{}),
+    ...(prov==='__P10__' && text.includes('tag=c7a]') ? {sessionOptions:{interactionMode:'plan'}}:{}),
     presentation
   })
   const a = res.outcome ?? res
@@ -309,7 +309,21 @@ async function focusChatInUi(page, sid) {
     }
   }
   await rpc(page, 'agentSession.reveal', { sessionId: sid }).catch(() => {})
-  await sleep(900)
+  await waitFor(()=>page.evaluate(id=>{
+    const store=window.__store?.getState()
+    if(!store)return false
+    const pair=Object.entries(store.unifiedTabsByWorktree).find(([key,tabs])=>tabs.some(t=>t.entityId===id))
+    if(!pair)return false
+    const [wt,tabs]=pair
+    const tab=tabs.find(t=>t.entityId===id)
+    store.setActiveView('terminal')
+    store.setActiveWorktree(wt,undefined,{skipActivationSpawn:true})
+    store.focusGroup(wt,tab.groupId)
+    store.activateTab(tab.id,{worktreeId:wt})
+    store.setActiveTabType('agent-session',wt)
+    return true
+  },sid),4000,'workspace tab').catch(()=>{})
+  await sleep(1500)
   await dismissTips()
   await sleep(400)
 }
@@ -372,7 +386,7 @@ async function waitForTelemetryFlush(minAttempts = 0, minContinued = 0, timeoutM
 
 async function readVisibleBannerText(page) {
   return await evalRetry(page, () => {
-    const text = document.body?.innerText || ''
+    const text = (document.body?.innerText || '')+'\n'+[...document.querySelectorAll('[title],[aria-label]')].filter(el=>el.getClientRects().length).map(el=>el.title||el.getAttribute('aria-label')).join('\n')
     const lines = text.split('\n').map((l) => l.trim()).filter(Boolean)
     const bannerLines = lines.filter((l) => /usage limit|resets|continue|automatically|switch|account|limit|auto at/i.test(l))
     return { bannerLines, tail: lines.slice(-25) }
@@ -786,7 +800,7 @@ async function runCase() {
 
 
   else if (caseName === 'case4a') {
-    const resetA = nowSec() + 65
+    const resetA = nowSec() + 100
     const resetB = nowSec() + 3600
     const resetC = nowSec() + 7200
     await setPausedAccounts(page, provider, [ACCT.C])
@@ -834,6 +848,7 @@ async function runCase() {
 
     const secLeftBeforeUi = resetA - nowSec()
     await focusChatInUi(page, sidX)
+    await waitFor(async()=> (await readVisibleBannerText(page)).bannerLines.some(l=>/auto at|will continue/i.test(l)),7000,'banner',500).catch(()=>{})
     const uiX = await readVisibleBannerText(page)
     await focusChatInUi(page, sidN)
     const uiN = await readVisibleBannerText(page)
@@ -867,7 +882,7 @@ async function runCase() {
     const activeAfter = await getActiveAccount(page)
     const xSnap = inspectSnapContains('c4a_x', 'A', 'UNIQUE_PROMPT_C4A_X')
     const nSnap = inspectSnapContains('c4a_n', 'A', 'UNIQUE_PROMPT_C4A_N')
-    const autoLineX = (uiX.bannerLines.find((l) => /__P70__ will continue|auto at/i.test(l)) || xBannerStr).split(/__P70__ will continue/i).at(-1)
+    const autoLineX = uiX.bannerLines.map(l=>l.match(/(?:will continue[^0-9]*|auto at[^0-9]*)([0-9]{1,2}:[0-9]{2})/i)?.[1]).filter(Boolean).join(' ')
     const xShowsAutoA = expectedA.some((s) => autoLineX.toLowerCase().includes(s.toLowerCase()))
     const xShowsAutoB = expectedB.some((s) => autoLineX.toLowerCase().includes(s.toLowerCase()))
     summary.details = { resetA, resetB, secLeftBeforeUi, expectedA, xShowsA, nShowsA, xShowsB, xShowsAutoA, xShowsAutoB, autoLineX, uiX, uiN, activeAfter, xSnap, nSnap }
@@ -929,6 +944,7 @@ async function runCase() {
     await sleep(3000)
 
     await focusChatInUi(page, sidX)
+    await waitFor(async()=> (await readVisibleBannerText(page)).bannerLines.some(l=>/auto at|will continue/i.test(l)),7000,'banner',500).catch(()=>{})
     const uiX = await readVisibleBannerText(page)
     const expectedA = expectedTimeSubstrings(resetA)
     const expectedB = expectedTimeSubstrings(resetB)
@@ -1261,8 +1277,9 @@ async function runCase() {
     const cReqs = readServerLog().filter((e) => e.provider === provider && e.method === 'POST' && e.account === 'C' && e.tag === 'c7a').length
     const tel = await waitForTelemetryFlush(0, 0, 14_000)
     const childWorkActive = tel.attempts.filter((a) => a.reason === 'child_work_active' && a.skip_reason === 'child_work_active' && a.outcome === 'skipped')
-    summary.details = { sid7a, activeAfter, cReqs, childWorkActiveCount: childWorkActive.length, tel }
-    summary.passed = activeAfter === ACCT.B && cReqs === 0
+    const qCalls=readServerLog().filter(e=>e.tag==='c7a'&&e.method==='POST').length
+    summary.details = { sid7a, activeAfter, cReqs, qCalls, childWorkActiveCount: childWorkActive.length, tel }
+    summary.passed = activeAfter === ACCT.B && cReqs === 0 && qCalls===1
   }
 
 
@@ -1561,6 +1578,8 @@ console.log('PATCHED_SOURCE_UNKNOWN', st.sid, 'journalChanges=' + info.changes)
     throw new Error(`Unknown case: ${caseName}`)
   }
 
+  summary.details.visibleTimes=(summary.details.uiX?.bannerLines||[]).flatMap(l=>l.match(/[0-9]{1,2}:[0-9]{2}/g)||[])
+  summary.details.expectedTimes=[summary.details.resetA,summary.details.resetB]
   fs.writeFileSync(resultPath, JSON.stringify(summary, null, 2))
   out('RESULT', summary)
   if (!summary.passed) process.exitCode = 1

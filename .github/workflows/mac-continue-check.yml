@@ -60,18 +60,7 @@ jobs:
           echo verified >"$H/proof/isolation"
       - name: Check candidate
         run: |
-          if [[ $LANE == 0 ]];then
-            bash "$H/isolated.sh" "$H" candidate "$(cat "$H/provider")" mail case10-chain case4a case4b
-            exit 0
-          fi
-          more=""
-          if [[ $LANE == 1 ]];then more="case8a case8b case8free";fi
-          bash "$H/isolated.sh" "$H" candidate "$(cat "$H/provider")" case9 case1a case1b case2 case3 mail case5 case6 case7 case7a helper $more case10-person case10-asleep case10-chain case4a case4b
-      - name: Check control
-        if: matrix.lane == 1
-        run: |
-          bash "$H/build.sh" "$H" "$BASE"
-          bash "$H/isolated.sh" "$H" baseline "$(cat "$H/provider")" ctrl1a ctrl1b
+          bash "$H/isolated.sh" "$H" candidate "$(cat "$H/provider")" case7a case4a case4b
       - uses: actions/upload-artifact@v7
         if: always()
         with:

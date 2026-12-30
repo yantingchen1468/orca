@@ -10,5 +10,7 @@ export __P71___BACKGROUND_LAUNCH=1
 export __P71___BUILD_IDENTITY=stable
 export __P71_____P41___WRITE_KEY="$(uuidgen)"
 for task in build:cli build:electron-vite;do
- if ! pnpm run "$task" >"$h/build.log" 2>&1;then echo "Failed $task";exit 1;fi
+ args=()
+ if [[ $task = build:electron-vite ]];then args=(--mode e2e);fi
+ if ! pnpm run "$task" ${args[@]+"${args[@]}"} >"$h/build.log" 2>&1;then echo "Failed $task";exit 1;fi
 done

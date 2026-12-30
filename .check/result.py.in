@@ -7,7 +7,7 @@ def rows(file):
 r=json.loads((d/'result.json').read_text()) if (d/'result.json').exists() else {}
 m=r.get('details',{})
 safe={'case':d.name,'passed':bool(r.get('passed') and sys.argv[2]=='0' and not (d/'forced').exists() and (d.name!='case6' or r['phase']==2)),'boots':len(list(d.glob('boot?')))}
-for k in ['started','mails','resumes','before','selected','switchMs','cReqCount','bPostReqsForX','bPostReqsForXY','a200AfterResetA','aContinues','a429Count','xShowsAutoA','xShowsAutoB','xShowsB','chainLimitCount','personReasonCount','notEligibleCount','cReqs']:
+for k in ['qCalls','started','mails','resumes','before','selected','switchMs','cReqCount','bPostReqsForX','bPostReqsForXY','a200AfterResetA','aContinues','a429Count','xShowsAutoA','xShowsAutoB','xShowsB','chainLimitCount','personReasonCount','notEligibleCount','cReqs']:
  if isinstance(m.get(k),(int,bool)):safe[k]=m[k]
 for k in ['xSnap','ySnap','nSnap','picked','snap']:
  if k in m:safe[k]=[m[k]['continueCount'],m[k]['sameConversation']]
@@ -20,6 +20,9 @@ if m.get('tel'):
  safe['started']=sum(a.get('result')=='turn_started' for a in t['continued'])
  safe['reason']=[a['reason'] for a in t['attempts'] if a.get('reason') in ('not_eligible','person_or_newer_work','chain_limit','child_work_active')]
 safe['posts']=[str(a.get('account','?'))+str(a.get('status','?'))+'/'+a['tag'] for a in rows('server.jsonl') if a.get('method')=='POST' and re.fullmatch('[a-z0-9_]{1,24}',a.get('tag') or '')]
+safe['times']=m.get('visibleTimes',[])[:12]
+safe['expected']=m.get('expectedTimes')
+safe['continuations']=[a.get('account') for a in rows('server.jsonl') if a.get('event')=='input' and re.match('Continue',a.get('lastUser',''))]
 if not safe['passed']:
  e=r.get('error','')+' '+(d/'events').read_text(errors='ignore')[-3000:]
  safe['uiTimes']=re.findall(r'\b[0-9]{1,2}:[0-9]{2}\b',str(m.get('uiX',{}).get('bannerLines',[])))[:10]
