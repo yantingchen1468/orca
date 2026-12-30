@@ -22,6 +22,7 @@ import type {
 } from '../../history/restoration/terminal-history-cold-restore-info'
 import type { HistoryReader } from '../../history/restoration/history-reader'
 import type { PendingOutputRecord } from '../../protocol/daemon-rpc-contract'
+import { yieldToShownRestore } from '../../../providers/pty/restore-priority'
 import type { TerminalSnapshot } from '../../protocol/terminal-snapshot'
 
 /** Rebase live on disk history, replaying checkpoint, log and pending records through one emulator when it can. */
@@ -140,7 +141,7 @@ export async function buildDurableCheckpointSnapshot(opts: {
       scrollback: DAEMON_RESTORE_SCROLLBACK_ROWS,
       windowsPty: historyReplayWindowsPty(opts.resizeModel)
     })
-    replay = new ColdRestoreReplayWriter(emulator)
+    replay = new ColdRestoreReplayWriter(emulator, () => yieldToShownRestore(opts.sessionId))
     if (restoreInfo) {
       // Match the live seed even when the original checkpoint held a dead TUI's alternate screen.
       const segments = opts.isFirstTake

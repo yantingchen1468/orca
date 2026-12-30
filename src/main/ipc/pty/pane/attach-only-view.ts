@@ -46,7 +46,11 @@ export async function attachViewAfterHiddenStart<T extends object>(
   if (hiddenByMain) {
     setHidden(ptyId, false)
   }
-  const attaching = attachingRendererViewPtys.get(ptyId) ?? { views: 0, skippedHide: false }
+  const attaching = attachingRendererViewPtys.get(ptyId) ?? {
+    views: 0,
+    skippedHide: false,
+    since: performance.now()
+  }
   attaching.views += 1
   attachingRendererViewPtys.set(ptyId, attaching)
   let attached: T

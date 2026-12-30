@@ -1,6 +1,7 @@
 import '../../pty-subprocess/testing/mock-descendant-sweep'
 import { expect, it, vi } from 'vitest'
 import { DaemonPtyAdapter } from '../adapter/daemon-pty-adapter'
+import { attachingRendererViewPtys } from '../../../providers/pty/restore-priority'
 import { registerDaemonPtyAdapterHarness } from '../testing/daemon-pty-adapter-harness.test-fixture'
 
 const harness = registerDaemonPtyAdapterHarness('orca-parallel-restore-')
@@ -27,6 +28,37 @@ it('restores the full stored history of every terminal when an app start reattac
     const missing = SESSIONS.filter((id, i) => !restored[i].snapshot?.includes(`${id} row 0;`))
     expect(missing).toEqual([])
   } finally {
+    restarted.dispose()
+  }
+})
+
+it('restores the full kept output of hidden terminals beside a view that never finishes attaching', async () => {
+  const hidden = SESSIONS.slice(0, 5)
+  const terminals = []
+  for (const sessionId of hidden) {
+    await harness.adapter.spawn({ ...size, sessionId })
+    terminals.push(harness.subprocess)
+  }
+  await harness.adapter.disconnectOnly()
+  // More than the service keeps, so each app start has to replay a part of it.
+  const lines = Array.from({ length: 40_000 }, (_, i) => `row ${i}; ${'x'.repeat(60)}\r\n`)
+  for (const terminal of terminals) {
+    for (let at = 0; at < lines.length; at += 1000) {
+      terminal.emitData(lines.slice(at, at + 1000).join(''))
+    }
+  }
+
+  const restarted = new DaemonPtyAdapter(harness.options)
+  attachingRendererViewPtys.set('hangs', { views: 1, skippedHide: false, since: performance.now() })
+  try {
+    const restored = await Promise.all(
+      hidden.map((sessionId) => restarted.spawn({ ...size, sessionId }))
+    )
+    expect(
+      restored.map(({ snapshot }) => ['row 35000;', 'row 39999;'].map((r) => snapshot?.includes(r)))
+    ).toEqual(hidden.map(() => [true, true]))
+  } finally {
+    attachingRendererViewPtys.delete('hangs')
     restarted.dispose()
   }
 })
