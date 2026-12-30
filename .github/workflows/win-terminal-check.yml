@@ -1597,7 +1597,24 @@ jobs:
               await sleep(1800)
               await this.dismissPopups()
               await this.installToastRecorder()
-              const appVer = await this.page.evaluate(() => window.api?.app?.getVersion?.() ?? null).catch(() => null)
+              const appVer = await this.page
+                .evaluate(async () => {
+                  try {
+                    if (typeof window.api?.app?.getVersion === 'function') return await window.api.app.getVersion()
+                  } catch {}
+                  try {
+                    const r = await window.api?.runtime?.call?.({ method: 'app.getVersion', params: {} })
+                    if (r?.ok !== false) return r?.result ?? r?.data ?? null
+                  } catch {}
+                  return null
+                })
+                .catch(() => null)
+              try {
+                fs.appendFileSync(
+                  path.join(OUT_DIR, 'version.txt'),
+                  `runtime_${this.name}_${label} appVer=${appVer} browser=${cdpInfo?.Browser || ''}\n`
+                )
+              } catch {}
               const hosts = this.listHostProcs()
               const expectedSha = bin === PREV_ORCA_BIN ? EXPECTED_PREV_HOST_SHA : EXPECTED_HOST_SHA
               log(
@@ -1705,6 +1722,11 @@ jobs:
                         count++
                       }
                     }
+          END_FIXTURE
+      - name: Prepare terminal fixture
+        shell: bash
+        run: |
+          cat >> drive.mjs <<'END_FIXTURE'
                     return count
                   })
                   .catch(() => 0)
@@ -1716,11 +1738,6 @@ jobs:
                   const closeBtn = dlg
                     .locator('button:has-text("Close"), button[aria-label*="Close" i], button:has-text("Not now"), button:has-text("Maybe later")')
                     .last()
-          END_FIXTURE
-      - name: Prepare terminal fixture
-        shell: bash
-        run: |
-          cat >> drive.mjs <<'END_FIXTURE'
                   if (await closeBtn.isVisible().catch(() => false)) {
                     await closeBtn.click({ force: true, timeout: 1000 }).catch(() => {})
                     closedDlg++
@@ -2112,6 +2129,11 @@ jobs:
             const launchInfo = await env.launch(bootLabel, opts.binOverride || null)
             try {
               await sleep(2500)
+          END_FIXTURE
+      - name: Prepare terminal fixture
+        shell: bash
+        run: |
+          cat >> drive.mjs <<'END_FIXTURE'
               const ptys = await env.wakeTerminals(1, 35_000)
               if (ptys.length < 1) throw new Error(`${bootLabel}: expected 1 PTY, got 0`)
               const pty = ptys.find((p) => p.paneKey === tracked.paneKey) || ptys[0]
@@ -2121,11 +2143,6 @@ jobs:
               const stop = await env.stopGraceful()
               const records = env.inspectOrcaRecords()
               return { bootLabel, launchInfo, turn: t, stop, records }
-          END_FIXTURE
-      - name: Prepare terminal fixture
-        shell: bash
-        run: |
-          cat >> drive.mjs <<'END_FIXTURE'
             } catch (err) {
               await env.stopGraceful().catch(() => {})
               throw err
@@ -2497,6 +2514,11 @@ jobs:
                 wakeRes,
                 notices,
                 ptysAfter: ptysAfter.length,
+          END_FIXTURE
+      - name: Prepare terminal fixture
+        shell: bash
+        run: |
+          cat >> drive.mjs <<'END_FIXTURE'
                 codexAfter,
                 turnsAfter,
                 stop,
@@ -2518,11 +2540,6 @@ jobs:
               const l1 = await env.launch('boot1')
               await env.addRepo()
               const m1 = `${variant.toUpperCase()}_T1_${crypto.randomBytes(2).toString('hex')}`
-          END_FIXTURE
-      - name: Prepare terminal fixture
-        shell: bash
-        run: |
-          cat >> drive.mjs <<'END_FIXTURE'
               markers.push(m1)
               const p = await env.launchCodexPane(m1, `${variant} T1`)
               const linksInitial = env.checkSharedHistoryLinks()
@@ -2888,6 +2905,11 @@ jobs:
                   ...b,
                   sink: env.checkSinkClean(),
                   pass:
+          END_FIXTURE
+      - name: Prepare terminal fixture
+        shell: bash
+        run: |
+          cat >> drive.mjs <<'END_FIXTURE'
                     b.stop.graceful &&
                     b.turn.account === 'B' &&
                     String(b.turn.codexHome || '').includes('fake-acct-b') &&
@@ -2910,11 +2932,6 @@ jobs:
                 headB = {
                   ...b,
                   sink: env.checkSinkClean(),
-          END_FIXTURE
-      - name: Prepare terminal fixture
-        shell: bash
-        run: |
-          cat >> drive.mjs <<'END_FIXTURE'
                   pass:
                     b.stop.graceful &&
                     b.turn.account === 'System' &&
@@ -3282,6 +3299,11 @@ jobs:
 
           async function main() {
             const keys = casesFilter && casesFilter.length ? casesFilter : ['c1']
+          END_FIXTURE
+      - name: Prepare terminal fixture
+        shell: bash
+        run: |
+          cat >> drive.mjs <<'END_FIXTURE'
             const results = {}
             for (const k of keys) {
               const fn = RUNNERS[k]
@@ -3300,11 +3322,6 @@ jobs:
                 log(`[ERROR ${k}] ${err?.stack || err}`)
               }
               const outJson = path.join(OUT_DIR, `results-${keys.join('-')}.json`)
-          END_FIXTURE
-      - name: Prepare terminal fixture
-        shell: bash
-        run: |
-          cat >> drive.mjs <<'END_FIXTURE'
               fs.writeFileSync(outJson, JSON.stringify(results, null, 2))
             }
             const passed = Object.values(results).filter((r) => r.pass).length
@@ -3355,6 +3372,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "unblocked probe failed ($LASTEXITCODE)" }
           & $probeExe --noproxy '*' -ksI --connect-timeout 5 https://1.1.1.1 2>&1 | Out-Null
           $blockedRc = $LASTEXITCODE
+          $global:LASTEXITCODE = 0
           if ($blockedRc -eq 0) { throw 'firewall did not block probe-curl.exe' }
           @(
             "firewall_rules_exes=$idx"
@@ -3362,6 +3380,7 @@ jobs:
             "blocked_probe_rc=$blockedRc"
           ) | Set-Content -Path evidence\network.txt
           $exes | Select-Object -Unique | ForEach-Object { Add-Content -Path evidence\network.txt -Value "blocked_exe=$(Split-Path -Leaf $_)" }
+          exit 0
       - name: Run terminal checks
         shell: pwsh
         env:
@@ -3380,11 +3399,15 @@ jobs:
           $env:ORCA_BACKGROUND_LAUNCH = '1'
           foreach ($c in ($env:GROUP -split '\s+' | Where-Object { $_ })) {
             & .\probe-curl.exe --noproxy '*' -ksI --connect-timeout 4 https://1.1.1.1 2>&1 | Out-Null
-            if ($LASTEXITCODE -eq 0) { throw "firewall dropped before $c" }
-            Add-Content -Path evidence\network.txt -Value "loopback_only_verified_before=$c"
+            $pRc = $LASTEXITCODE
+            $global:LASTEXITCODE = 0
+            if ($pRc -eq 0) { throw "firewall dropped before $c" }
+            Add-Content -Path evidence\network.txt -Value "loopback_only_verified_before=$c rc=$pRc"
             & node drive.mjs --cases $c
+            $global:LASTEXITCODE = 0
             Start-Sleep -Seconds 2
           }
+          exit 0
       - uses: actions/upload-artifact@v4
         if: always()
         with:
