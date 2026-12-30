@@ -1,0 +1,253 @@
+
+import crypto from 'node:crypto'
+import fs from 'node:fs'
+import http from 'node:http'
+import net from 'node:net'
+import path from 'node:path'
+import { createRequire } from 'node:module'
+import { execFileSync } from 'node:child_process'
+
+export function parseArgs(argv) {
+  const out = {}
+  for (let i = 0; i < argv.length; i += 1) {
+    const k = argv[i]
+    if (k.startsWith('--')) {
+      const name = k.slice(2)
+      const val = argv[i + 1]
+      if (val === undefined || val.startsWith('--')) out[name] = true
+      else { out[name] = val; i += 1 }
+    }
+  }
+  return out
+}
+
+export const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+export function makeCtx(args) {
+  const pwRoot = args['pw-root']
+  const runDir = args['run-dir']
+  const cdpPort = Number(args['cdp-port'])
+  const phase = Number(args.phase || 1)
+  const require = createRequire(import.meta.url)
+  const { chromium } = require(path.join(pwRoot, 'node_modules', 'playwright-core'))
+  const { DatabaseSync } = require('node:sqlite')
+
+  const repoDir = path.join(runDir, 'repo')
+  const userData = path.join(runDir, 'userData')
+  const flagPath = path.join(runDir, 'limit.flag')
+  const serverLogPath = path.join(runDir, 'server.jsonl')
+  const fullReqPath = path.join(runDir, 'requests-full.jsonl')
+  const telemetryLogPath = path.join(runDir, 'telemetry.jsonl')
+  const usageControlPath = path.join(runDir, 'usage-control.json')
+  const continueActionPath = path.join(runDir, 'continue-action.json')
+  const releaseSubagentPath = path.join(runDir, 'release-subagent.flag')
+  const orchDbPath = path.join(userData, 'orchestration.db')
+  const worktree = 'path:' + repoDir.replace(/\\/g, '/')
+  const trackedPids = []
+
+  function log(k, v) {
+    const line = `${k} ${JSON.stringify(v)}`
+    console.log(line)
+    fs.appendFileSync(path.join(runDir, 'driver.log'), `${new Date().toISOString()} [p${phase}] ${line}\n`)
+  }
+
+  function readJsonl(p) {
+    if (!fs.existsSync(p)) return []
+    return fs.readFileSync(p, 'utf8').split('\n').filter(Boolean).map((l) => {
+      try { return JSON.parse(l) } catch { return { raw: l } }
+    })
+  }
+
+  function setLimitFlag(val) {
+    if (!val) {
+      if (fs.existsSync(flagPath)) fs.unlinkSync(flagPath)
+    } else {
+      fs.writeFileSync(flagPath, `${val}\n`)
+    }
+  }
+
+  function setUsageControl(obj) {
+    if (!obj) {
+      if (fs.existsSync(usageControlPath)) fs.unlinkSync(usageControlPath)
+    } else {
+      fs.writeFileSync(usageControlPath, JSON.stringify(obj, null, 2))
+    }
+  }
+
+  function queryDb(dbPath, sql, params = []) {
+    if (!fs.existsSync(dbPath)) return []
+    let db
+    try {
+      db = new DatabaseSync(dbPath, { open: true, readOnly: true })
+      return db.prepare(sql).all(...params)
+    } catch (err) {
+      return [{ _error: String(err?.message || err) }]
+    } finally {
+      try { db?.close() } catch {}
+    }
+  }
+
+  function getRecord(sessionId) {
+    const rows = queryDb(path.join(userData, 'agent-session-domain.db'), 'select record_json from agent_session_records where session_id=?', [sessionId])
+    return rows[0]?.record_json ? JSON.parse(rows[0].record_json) : null
+  }
+
+  function getOrchMessages() {
+    return queryDb(orchDbPath, 'select id, sequence, from_handle, to_handle, type, subject, body, payload, created_at from messages order by sequence asc')
+  }
+
+  function getDispatchRow(dispatchId) {
+    return queryDb(orchDbPath, 'select id, task_id, status, assignee_handle, assignee_@5_lower@_session_id, completed_at from dispatch_contexts where id=?', [dispatchId])[0] ?? null
+  }
+
+  async function connect() {
+    const browser = await chromium.connectOverCDP(`http://127.0.0.1:${cdpPort}`)
+    const ctx = browser.contexts()[0]
+    while (!ctx.pages().length) await sleep(100)
+    const page = ctx.pages()[0]
+    await page.setViewportSize({ width: 1280, height: 800 })
+    await page.waitForFunction(() => window.api?.runtime?.call !== undefined, { timeout: 30_000 })
+    await sleep(2000)
+    const seed=await page.evaluate(async()=> (await window.api.@1_lower@Accounts.list()).accounts.map(a=>a.id).sort().join(','))
+    if(seed!=='fake-acct-a,fake-acct-b,fake-acct-c') throw Error('Wrong fixture')
+    if (phase === 1) {
+      await page.evaluate(async (p) => { await window.api.repos.add({ path: p, kind: 'git' }) }, repoDir)
+      await sleep(1000)
+    }
+    return { browser, page }
+  }
+
+  async function rpc(page, method, params = {}, withOrch = false) {
+    const payload = { method, params, ...(withOrch ? { orchestration: { contractVersion: 1, requestId: crypto.randomUUID() } } : {}) }
+    const resp = await page.evaluate((arg) => window.api.runtime.call(arg), payload)
+    if (!resp || resp.ok === false) throw new Error(`RPC ${method} failed: ${JSON.stringify(resp)}`)
+    return resp.result ?? resp.data ?? resp
+  }
+
+  async function refreshUsage(page, provider) {
+    await page.evaluate(async (kind) => {
+      if (kind === '@0_lower@' || kind === 'both') {
+        await window.api.rateLimits?.fetchInactive@0_title@Accounts?.(false, true).catch(() => {})
+        await window.api.@0_lower@Usage?.refresh?.().catch(() => {})
+      }
+      if (kind === '@1_lower@' || kind === 'both') {
+        await window.api.rateLimits.fetchInactive@1_title@Accounts(true)
+        await window.api.@1_lower@Usage?.refresh?.().catch(() => {})
+      }
+      await window.api.rateLimits?.refreshAll?.().catch(() => {})
+    }, provider)
+  }
+
+  async function getActiveAccount(page, provider) {
+    return page.evaluate(async (kind) => {
+      const res = kind === '@1_lower@' ? await window.api.@1_lower@Accounts.list() : await window.api.@0_lower@Accounts.list()
+      return res?.activeAccountId ?? null
+    }, provider)
+  }
+
+  async function launchChat(page, provider, text) {
+    const res = await rpc(page, 'agent.launch', {
+      agent: provider,
+      surface: 'chat',
+      target: { kind: 'existing', worktree },
+      prompt: { text, delivery: 'submit' },
+      presentation: 'focused'
+    })
+    const a = res.outcome ?? res
+    return a.sessionId ?? a.@5_lower@SessionId ?? String(a.handle).split(':').pop()
+  }
+
+  async function openChatInUi(page, sessionId) {
+
+    for (let pass = 0; pass < 5; pass += 1) {
+      for (const label of ['Use Chat UI', 'Got it', 'Dismiss', 'Skip']) {
+        const loc = page.locator(`button:has-text("${label}")`).first()
+        if (await loc.isVisible().catch(() => false)) {
+          await loc.click({ force: true }).catch(() => {})
+          await sleep(250)
+        }
+      }
+    }
+
+    const card = page.locator('[role=option][data-worktree-id]').first()
+    if (await card.isVisible().catch(() => false)) {
+      await card.click({ force: true }).catch(() => {})
+      await sleep(700)
+    }
+    await rpc(page, 'agentSession.reveal', { sessionId }).catch(() => {})
+    await sleep(1200)
+  }
+
+  function stable(x) {
+    if (Array.isArray(x)) return x.map(stable)
+    return x && typeof x === 'object' ? Object.fromEntries(Object.keys(x).sort().map((k) => [k, stable(x[k])])) : x
+  }
+
+  async function sessionCommand(page, sessionId, verb, fields = {}) {
+    const method = 'agentSession.' + verb
+    const rec = getRecord(sessionId)
+    const payloadFingerprint = crypto.createHash('sha256').update(JSON.stringify(stable({ method, sessionId, fields }))).digest('hex')
+    return rpc(page, method, {
+      ...fields,
+      envelope: {
+        sessionId,
+        expectedRuntimeFence: rec.lease.runtimeFence,
+        clientOperationId: `${Date.now()}-${crypto.randomUUID().replaceAll('-', '')}`,
+        payloadFingerprint
+      }
+    })
+  }
+
+  return {
+    pwRoot, runDir, cdpPort, phase, repoDir, userData, worktree,
+    flagPath, serverLogPath, fullReqPath, telemetryLogPath, usageControlPath,
+    continueActionPath, releaseSubagentPath, orchDbPath,
+    log, readJsonl, setLimitFlag, setUsageControl, queryDb, getRecord,
+    getOrchMessages, getDispatchRow, connect, rpc, refreshUsage, getActiveAccount,
+    launchChat, openChatInUi, sessionCommand
+  }
+}
+
+export function httpGetJson(url) {
+  return new Promise((resolve) => {
+    const req = http.get(url, { timeout: 2000 }, (res) => {
+      let body = ''
+      res.on('data', (c) => (body += c))
+      res.on('end', () => {
+        try { resolve({ ok: res.statusCode === 200, status: res.statusCode, data: JSON.parse(body) }) }
+        catch { resolve({ ok: res.statusCode === 200, status: res.statusCode, body }) }
+      })
+    })
+    req.on('error', (err) => resolve({ ok: false, error: err.code || err.message }))
+    req.on('timeout', () => { req.destroy(); resolve({ ok: false, error: 'TIMEOUT' }) })
+  })
+}
+
+export function isPortFree(port) {
+  return new Promise((resolve) => {
+    const s = net.createServer()
+    s.once('error', () => resolve(false))
+    s.once('listening', () => s.close(() => resolve(true)))
+    s.listen(port, '127.0.0.1')
+  })
+}
+
+export function isWinPidAlive(pid) {
+  if (!pid) return false
+  try {
+    const out = execFileSync('pwsh.exe', ['-NoProfile', '-Command', `if (Get-Process -Id ${Number(pid)} -ErrorAction SilentlyContinue) { 'ALIVE' } else { 'DEAD' }`], { encoding: 'utf8', timeout: 5000 })
+    return out.trim().includes('ALIVE')
+  } catch {
+    return false
+  }
+}
+
+export async function waitFor(fn, timeoutMs = 40_000, desc = 'condition') {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const r = await fn()
+    if (r) return r
+    await sleep(300)
+  }
+  throw new Error(`Timed out waiting for ${desc}`)
+}

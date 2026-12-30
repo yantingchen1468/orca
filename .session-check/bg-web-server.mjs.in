@@ -1,0 +1,42 @@
+#!/usr/bin/env node
+import http from 'node:http'
+import { readFileSync, appendFileSync, writeFileSync } from 'node:fs'
+
+const [portArg, pidFile] = process.argv.slice(2)
+const port = Number(portArg)
+if (!port || !pidFile) {
+  console.error('Usage: node bg-web-server.mjs <port> <pidFile>')
+  process.exit(2)
+}
+
+const startedAt = Date.now()
+const server = http.createServer((req, res) => {
+  res.writeHead(200, { 'content-type': 'application/json' })
+  res.end(JSON.stringify({ ok: true, pid: process.pid, port, startedAt, url: req.url || '/' }))
+})
+
+server.on('error', (err) => {
+  try {
+    appendFileSync(`${pidFile}.log`, `${new Date().toISOString()} error ${err.code || err.message}\n`)
+  } catch {}
+  console.error(err.message)
+  process.exit(1)
+})
+
+server.listen(port, '127.0.0.1', () => {
+  if(process.platform==="linux")writeFileSync(pidFile+".birth",readFileSync("/proc/self/stat","utf8").split(" ")[21])
+  writeFileSync(pidFile, `${process.pid}\n`)
+  appendFileSync(`${pidFile}.log`, `${new Date().toISOString()} listening pid=${process.pid} port=${port}\n`)
+  console.log(`BG_SERVER_READY pid=${process.pid} port=${port}`)
+})
+
+for (const sig of ['SIGTERM', 'SIGINT']) {
+  process.on(sig, () => {
+    try {
+      appendFileSync(`${pidFile}.log`, `${new Date().toISOString()} signal ${sig} pid=${process.pid}\n`)
+    } catch {}
+    server.close(() => process.exit(0))
+    setTimeout(() => process.exit(0), 500).unref()
+  })
+}
+process.on('disconnect',()=>server.close(()=>process.exit(0)))

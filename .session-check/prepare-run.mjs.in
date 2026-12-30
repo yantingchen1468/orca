@@ -1,0 +1,402 @@
+#!/usr/bin/env node
+
+
+
+import crypto from 'node:crypto'
+import { execFileSync } from 'node:child_process'
+import { chmodSync, existsSync, lstatSync, mkdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+
+const positional = []
+let accountCount = 3
+let usageRelay = true
+let telemetryOn = false
+let autoSwitchOff = false
+let botsOn = true
+let initLimit = null
+let initResetB = 0
+
+for (let i = 2; i < process.argv.length; i += 1) {
+  const a = process.argv[i]
+  if (a === '--accounts') accountCount = Number(process.argv[++i] || 3)
+  else if (a === '--no-usage-relay') usageRelay = false
+  else if (a === '--telemetry-on') telemetryOn = true
+  else if (a === '--auto-switch-off') autoSwitchOff = true
+  else if (a === '--bots-off') botsOn = false
+  else if (a === '--init-limit') initLimit = String(process.argv[++i] || '')
+  else if (a === '--init-reset-b') initResetB = Number(process.argv[++i] || 0)
+  else positional.push(a)
+}
+
+const [runDirArg, portArg, @1_lower@BinArg, @0_lower@BinArg, realHomeArg] = positional
+if (!runDirArg || !portArg) {
+  console.error('Usage: node prepare-run.mjs <runDir> <mockPort> [@1_lower@Bin] [@0_lower@Bin] [realHome] [options]')
+  process.exit(2)
+}
+
+const runDir = resolve(runDirArg)
+const mockPort = Number(portArg)
+const @1_lower@Bin=resolve(@1_lower@BinArg),@0_lower@Bin=resolve(@0_lower@BinArg),realHome=realHomeArg
+
+if (existsSync(join(runDir, 'userData'))) throw new Error(`Refusing to reuse ${runDir}`)
+
+const homeDir = join(runDir, 'home')
+const userData = join(runDir, 'userData')
+const repoDir = join(runDir, 'repo')
+const binDir = join(runDir, 'bin')
+const wsDir = join(runDir, 'workspaces')
+const tmpDir = join(runDir, 'tmp')
+
+mkdirSync(runDir, { recursive: true })
+const realRunDir = realpathSync(runDir)
+for (const d of [
+  homeDir,
+  join(homeDir, '.@1_lower@'),
+  join(homeDir, '.@0_lower@'),
+  join(homeDir, '.config'),
+  join(homeDir, '.local', 'share'),
+  join(homeDir, '.local', 'state'),
+  join(homeDir, '.cache'),
+  userData,
+  repoDir,
+  binDir,
+  wsDir,
+  tmpDir,
+  join(runDir, 'requests')
+]) {
+  if (existsSync(d) && lstatSync(d).isSymbolicLink()) {
+    throw new Error(`Refusing to write through symlink: ${d}`)
+  }
+  mkdirSync(d, { recursive: true })
+  const realD = realpathSync(d)
+  if (realD !== realRunDir && !realD.startsWith(`${realRunDir}/`)) {
+    throw new Error(`Refusing to write outside runDir: ${d} -> ${realD}`)
+  }
+}
+
+if (@1_lower@Bin && existsSync(@1_lower@Bin)) {
+  symlinkSync(@1_lower@Bin, join(binDir, '@1_lower@'))
+}
+
+if (@0_lower@Bin && existsSync(@0_lower@Bin)) {
+  const @0_lower@RealDir = join(binDir, '.@0_lower@-real')
+  mkdirSync(@0_lower@RealDir, { recursive: true })
+  const @0_lower@RealLink = join(@0_lower@RealDir, '@0_lower@')
+  symlinkSync(@0_lower@Bin, @0_lower@RealLink)
+  const @0_lower@Wrapper = join(binDir, '@0_lower@')
+  writeFileSync(
+    @0_lower@Wrapper,
+    `#!/usr/bin/env bash
+export @2_upper@_BASE_URL="http://127.0.0.1:${mockPort}"
+export @0_upper@_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+export DISABLE_AUTOUPDATER=1
+exec -a @0_lower@ "${@0_lower@RealLink}" "$@"
+`
+  )
+  chmodSync(@0_lower@Wrapper, 0o755)
+}
+
+if (usageRelay || telemetryOn) {
+  execFileSync(
+    process.env.OPENSSL || "openssl",
+    [
+      'req',
+      '-x509',
+      '-newkey',
+      'rsa:2048',
+      '-nodes',
+      '-days',
+      '2',
+      '-keyout',
+      join(tmpDir, 'usage-proxy.key'),
+      '-out',
+      join(tmpDir, 'usage-proxy.crt'),
+      '-subj',
+      '/CN=qa-local-relay',
+      '-addext',
+      'subjectAltName=DNS:api.@2_lower@.com,DNS:@4_lower@.com'
+    ],
+    { stdio: 'ignore' }
+  )
+}
+
+writeFileSync(
+  join(repoDir, 'README.md'),
+  '# QA Synthetic Repo\n\nPreview.\n'
+)
+execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: repoDir })
+execFileSync('git', ['config', 'user.name', 'QA Test User'], { cwd: repoDir })
+execFileSync('git', ['config', 'user.email', 'qa-test@example.invalid'], { cwd: repoDir })
+execFileSync('git', ['add', 'README.md'], { cwd: repoDir })
+execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: repoDir })
+
+function pickSampledInstallId() {
+  for (let i = 0; i < 10000; i += 1) {
+    const id = crypto.randomUUID()
+    const digest = crypto.createHash('sha256').update(`chat-account-switch:${id}`).digest()
+    if (digest.readUInt32BE(0) % 10000 < 1000) return id
+  }
+  throw new Error('Could not find sampled installId')
+}
+
+function makeFake@1_title@Jwt(email, sub, provId) {
+  const b64u = (obj) => Buffer.from(JSON.stringify(obj)).toString('base64url')
+  const now = Math.floor(Date.now() / 1000)
+  const header = { alg: 'none', typ: 'JWT' }
+  const payload = {
+    email,
+    email_verified: true,
+    sub,
+    iat: now - 60,
+    exp: now + 30 * 86400,
+    'https://api.@3_lower@.com/auth': {
+      @4_lower@_account_id: provId,
+      @4_lower@_plan_type: 'plus',
+      @4_lower@_user_id: sub,
+      user_id: sub
+    },
+    'https://api.@3_lower@.com/profile': { email, email_verified: true }
+  }
+  return `${b64u(header)}.${b64u(payload)}.qa_fake_sig`
+}
+
+const @1_lower@ConfigToml = `approval_policy = "never"
+[projects.${JSON.stringify(repoDir)}]
+trust_level = "trusted"
+`
+writeFileSync(join(homeDir, '.@1_lower@', 'config.toml'), @1_lower@ConfigToml)
+
+const nowMs = Date.now()
+const @1_lower@Defs = [
+  { id: 'fake-acct-a', email: 'fake-a@example.invalid', provId: 'acct_fake_a', label: 'Fake A' },
+  { id: 'fake-acct-b', email: 'fake-b@example.invalid', provId: 'acct_fake_b', label: 'Fake B' },
+  { id: 'fake-acct-c', email: 'fake-c@example.invalid', provId: 'acct_fake_c', label: 'Fake C' }
+].slice(0, accountCount)
+
+const @1_lower@ManagedAccounts = @1_lower@Defs.map(({ id, email, provId, label }, i) => {
+  const managedHomePath = join(userData, '@1_lower@-accounts', id, 'home')
+  mkdirSync(managedHomePath, { recursive: true })
+  writeFileSync(join(managedHomePath, '.@5_lower@-managed-home'), `${id}\n`)
+  const jwt = makeFake@1_title@Jwt(email, `user_${id}`, provId)
+  const auth = {
+    auth_mode: '@4_lower@',
+    @3_upper@_API_KEY: null,
+    tokens: {
+      id_token: jwt,
+      access_token: jwt,
+      refresh_token: `fake-refresh-${id}`,
+      account_id: provId
+    },
+    last_refresh: new Date().toISOString()
+  }
+  writeFileSync(join(managedHomePath, 'auth.json'), JSON.stringify(auth, null, 2), { mode: 0o600 })
+  writeFileSync(join(managedHomePath, 'config.toml'), @1_lower@ConfigToml)
+  return {
+    id,
+    email,
+    displayName: label,
+    managedHomePath,
+    managedHomeRuntime: 'host',
+    providerAccountId: provId,
+    workspaceAccountId: provId,
+    workspaceLabel: 'Plus',
+    @4_lower@User: { id: `user_${id}` },
+    createdAt: nowMs - 120_000 + i,
+    updatedAt: nowMs - 120_000 + i,
+    lastAuthenticatedAt: nowMs - 120_000 + i
+  }
+})
+
+const @0_lower@BaseSettings = {
+  skipDangerousModePermissionPrompt: true,
+  @0_lower@MdExcludes: [
+    `${realHome}/.@0_lower@/@0_upper@.md`,
+    `${realHome}/.@0_lower@/rules/**`,
+    `${realHome}/@0_upper@.md`,
+    `${realHome}/@0_upper@.local.md`
+  ]
+}
+writeFileSync(join(homeDir, '.@0_lower@', 'settings.json'), JSON.stringify(@0_lower@BaseSettings, null, 2))
+writeFileSync(
+  join(homeDir, '.@0_lower@.json'),
+  JSON.stringify(
+    {
+      hasCompletedOnboarding: true,
+      bypassPermissionsModeAccepted: true,
+      projects: {
+        [repoDir]: {
+          allowedTools: [],
+          hasTrustDialogAccepted: true,
+          hasCompletedProjectOnboarding: true
+        }
+      }
+    },
+    null,
+    2
+  )
+)
+
+const @0_lower@Defs = [
+  { tag: 'a', id: 'qa-@0_lower@-a', email: 'qa-a@example.invalid', label: 'Fake @0_title@ A' },
+  { tag: 'b', id: 'qa-@0_lower@-b', email: 'qa-b@example.invalid', label: 'Fake @0_title@ B' },
+  { tag: 'c', id: 'qa-@0_lower@-c', email: 'qa-c@example.invalid', label: 'Fake @0_title@ C' }
+].slice(0, accountCount)
+
+const @0_lower@ManagedAccounts = @0_lower@Defs.map(({ tag, id, email, label }, i) => {
+  const profileHome = join(userData, '@0_lower@-profiles', id, 'home')
+  mkdirSync(profileHome, { recursive: true, mode: 0o700 })
+  const hexTag = Buffer.from(`qa-${tag}`).toString('hex').padStart(12, '0').slice(-12)
+  const accountUuid = `00000000-0000-4000-8000-${hexTag}`
+  const orgUuid = `00000000-0000-4000-9000-${hexTag}`
+  writeFileSync(
+    join(profileHome, '.credentials.json'),
+    JSON.stringify(
+      {
+        @0_lower@AiOauth: {
+          accessToken: `sk-ant-oat01-qa-fake-oauth-${tag}`,
+          refreshToken: `sk-ant-ort01-qa-fake-refresh-${tag}`,
+          expiresAt: Date.now() + 30 * 24 * 3600 * 1000,
+          scopes: ['user:inference', 'user:profile', 'user:sessions:@0_lower@_code'],
+          subscriptionType: 'max',
+          rateLimitTier: 'default_@0_lower@_max_20x'
+        }
+      },
+      null,
+      2
+    ),
+    { mode: 0o600 }
+  )
+  writeFileSync(
+    join(profileHome, '.@0_lower@.json'),
+    JSON.stringify(
+      {
+        oauthAccount: {
+          accountUuid,
+          emailAddress: email,
+          organizationUuid: orgUuid,
+          organizationName: `QA ${tag.toUpperCase()}`,
+          organizationRole: 'admin',
+          billingType: 'stripe_subscription',
+          displayName: label
+        },
+        hasCompletedOnboarding: true,
+        bypassPermissionsModeAccepted: true,
+        projects: {
+          [repoDir]: {
+            allowedTools: [],
+            hasTrustDialogAccepted: true,
+            hasCompletedProjectOnboarding: true
+          }
+        }
+      },
+      null,
+      2
+    )
+  )
+  writeFileSync(join(profileHome, 'settings.json'), JSON.stringify(@0_lower@BaseSettings, null, 2))
+  return {
+    id,
+    email,
+    displayName: label,
+    managedAuthPath: '',
+    managedAuthRuntime: 'host',
+    authMethod: 'subscription-oauth',
+    organizationUuid: orgUuid,
+    organizationName: `QA ${tag.toUpperCase()}`,
+    createdAt: nowMs - 120_000 + i,
+    updatedAt: nowMs - 120_000 + i,
+    lastAuthenticatedAt: nowMs - 120_000 + i
+  }
+})
+
+const installId = telemetryOn ? pickSampledInstallId() : '00000000-0000-4000-8000-000000000000'
+const settings = {
+  workspaceDir: wsDir,
+  agentStatusHooksEnabled: true,
+  @0_lower@OAuthUsageEnabled: usageRelay,
+  @1_lower@ShareHistoryAcrossAccounts: true,
+  automaticAccountSwitching: !autoSwitchOff,
+  nativeChatAutoContinueAfterUsageLimit: true,
+  nativeChatAutoContinueAfterUsageLimitDefaultedOn: true,
+  nativeChatInheritShellEnvironment: false,
+  agentDefaultSurface: 'chat',
+  nativeChatProviders: { @0_lower@: true, @1_lower@: true },
+  botsEnabled: botsOn,
+  telemetry: {
+    optedIn: telemetryOn,
+    installId,
+    existedBeforeTelemetryRelease: false
+  },
+  automaticAccountSwitchFloors: {
+    @1_lower@: nowMs - 60_000,
+    @0_lower@: nowMs - 60_000,
+  },
+  @1_lower@ManagedAccounts,
+  active@1_title@ManagedAccountId: @1_lower@ManagedAccounts[0]?.id ?? null,
+  active@1_title@ManagedAccountIdsByRuntime: { host: @1_lower@ManagedAccounts[0]?.id ?? null, wsl: {} },
+  @0_lower@ManagedAccounts,
+  active@0_title@ManagedAccountId: @0_lower@ManagedAccounts[0]?.id ?? null,
+  active@0_title@ManagedAccountIdsByRuntime: { host: @0_lower@ManagedAccounts[0]?.id ?? null, wsl: {} },
+  providerAccountOrder: {
+    @1_lower@: @1_lower@ManagedAccounts.map((a) => a.id),
+    @0_lower@: @0_lower@ManagedAccounts.map((a) => a.id)
+  }
+}
+
+const @5_lower@Data = {
+  settings,
+  onboarding: { flowVersion: 4, closedAt: 1, outcome: 'completed', lastCompletedStep: 5 },
+  ui: {
+    contextualToursAutoEligible: false,
+    usagePercentageDisplayChangeNoticeDismissed: true
+  }
+}
+
+writeFileSync(join(userData, '@5_lower@-data.json'), JSON.stringify(@5_lower@Data, null, 2))
+writeFileSync(join(userData, 'settings.json'), JSON.stringify(settings, null, 2))
+
+if (initLimit) {
+  writeFileSync(join(runDir, 'limit.flag'), `${initLimit}\n`)
+  const limited = new Set(initLimit.toUpperCase().split(/[,\s]+/).filter(Boolean))
+  const nowSec = Math.floor(Date.now() / 1000)
+  const farReset = nowSec + 3600
+  const accounts = {}
+  for (const tag of ['A', 'B', 'C']) {
+    accounts[tag] = {
+      utilization: limited.has(tag) ? 100 : 5,
+      resetAtSec: tag === 'B' && initResetB > 0 ? nowSec + initResetB : farReset
+    }
+  }
+  writeFileSync(join(runDir, 'usage-control.json'), JSON.stringify({ accounts }, null, 2))
+  if (initResetB > 0) {
+    const bMs = (nowSec + initResetB) * 1000
+    const cMs = farReset * 1000
+    settings.accountCooldowns = {
+      @0_lower@: { 'v1:m:qa-@0_lower@-b:c.5h': bMs, 'v1:m:qa-@0_lower@-c:c.5h': cMs },
+      @1_lower@: { 'v1:m:fake-acct-b:x.5h': bMs, 'v1:m:fake-acct-c:x.5h': cMs }
+    }
+    @5_lower@Data.settings = settings
+    writeFileSync(join(userData, '@5_lower@-data.json'), JSON.stringify(@5_lower@Data, null, 2))
+    writeFileSync(join(userData, 'settings.json'), JSON.stringify(settings, null, 2))
+  }
+}
+
+console.log(
+  JSON.stringify(
+    {
+      runDir,
+      homeDir,
+      userData,
+      repoDir,
+      binDir,
+      tmpDir,
+      mockPort,
+      accountCount,
+      telemetryOn,
+      installId,
+      autoSwitchOff
+    },
+    null,
+    2
+  )
+)

@@ -1,0 +1,88 @@
+import fs from 'node:fs'
+import readline from 'node:readline'
+import {randomUUID as uuid} from 'node:crypto'
+import path from 'node:path'
+import {fork} from 'node:child_process'
+const [kind,...args]=process.argv.slice(2)
+const stream=kind==='stream',provider=stream?'@0_lower@':'@1_lower@'
+if(args.includes('--version')||args.includes('-v')){console.log(stream?'2.1.354 (@0_title@ Code)':'@1_lower@-cli 0.177.3');process.exit()}
+const dir=process.env.FIXTURE_DIR || path.resolve(process.env.@5_upper@_E2E_USER_DATA_DIR,"..")
+const base=stream?process.env.@0_upper@_CONFIG_DIR:process.env.@1_upper@_HOME
+const account=base.match(/(?:qa-@0_lower@-|fake-acct-)([abc])/i)?.[1]?.toUpperCase()||'?'
+const log=(e)=>fs.appendFileSync(dir+'/server.jsonl',JSON.stringify({provider,account,...e})+'\n')
+const out=o=>console.log(JSON.stringify(o))
+const arg=k=>args.find(v=>v.startsWith(k+'='))?.slice(k.length+1) || (args.includes(k)?args[args.indexOf(k)+1]:null)
+let threadId=arg('--session-id')||arg('--resume')||uuid(),server
+const frame=o=>out({uuid:uuid(),session_id:threadId,...o})
+const note=(method,params)=>out({method,params:{threadId,...params}})
+const terminal={itemId:'preview',processId:'1'}
+const resetsAt=Math.floor(Date.now()/1000)+3600
+const limits=usedPercent=>({primary:{usedPercent,windowDurationMins:300,resetsAt},planType:'plus'})
+log({event:'start',app:args.includes('app-server'),options:args.filter(a=>a.startsWith('--')).map(a=>a.split('=')[0])})
+const mode=()=>fs.existsSync(dir+'/mode')&&!fs.existsSync(dir+'/release')&&account==='B'?fs.readFileSync(dir+'/mode','utf8'):''
+if(args.includes('app-server') && ['exit','long'].includes(mode())){log({event:'exit-start'});process.exit(1)}
+async function turn(text,id){
+ if(mode()==='after'){log({event:'input',lastUser:text});log({event:'held-turn'});return}
+ const start=text.includes('QA_BG_SERVER=')
+ const limited=fs.existsSync(dir+'/limit.flag')&&fs.readFileSync(dir+'/limit.flag','utf8').trim().split(',').includes(account)
+ const turnId=uuid()
+ const status=limited?'failed':'completed'
+ const msg=limited?'Usage limit reached':'Lantern answer '+account
+ if(!stream){
+  const turn={id:turnId,status:'inProgress',items:[],error:null}
+  out({id,result:{turn}});note('turn/started',{turn})
+ }
+ if(!stream){
+  const item={type:'userMessage',id:uuid(),content:[{type:'text',text,text_elements:[]}]}
+  note('item/started',{turnId,item});note('item/completed',{turnId,item})
+ }
+ if(start){
+  const port=Number(text.match(/QA_BG_SERVER=(\d+)/)[1])
+  server=fork(new URL('./bg-web-server.mjs',import.meta.url),[String(port),dir+'/bg-server.pid'],{silent:true})
+  await new Promise(r=>server.stdout.once('data',r))
+  if(stream)frame({type:'system',subtype:'task_started',task_id:'preview',task_type:'local_bash',description:'Preview',is_backgrounded:true})
+  else note('item/started',{turnId,item:{type:'commandExecution',id:'preview',command:'preview',status:'inProgress',processId:'1',source:'unifiedExecStartup',cwd:process.cwd(),commandActions:[]}})
+ }
+ log({event:'input',lastUser:text,status:limited?429:200,hasToolResult:start})
+ await new Promise(r=>setTimeout(r,350))
+ if(stream){
+  const rate_limit_info={status:'rejected',rateLimitType:'five_hour',resetsAt}
+  if(limited)frame({type:'rate_limit_event',rate_limit_info})
+  frame({type:'assistant',parent_tool_use_id:null,...limited&&{api_error:'usage_limit_reached',api_error_params:{rate_limit_info}},message:{id:uuid(),model:'default',role:'assistant',content:[{type:'text',text:msg}]}})
+  frame({type:'result',subtype:'success',is_error:limited,num_turns:1,result:msg,duration_ms:350})
+ }else{
+  const error=limited?{message:msg,@1_lower@ErrorInfo:'usageLimitExceeded'}:null
+  if(limited){note('account/rateLimits/updated',{rateLimits:limits(100)});note('error',{turnId,error,willRetry:false})}
+  else note('item/completed',{turnId,item:{id:uuid(),type:'agentMessage',text:msg}})
+  note('turn/completed',{turn:{id:turnId,status,error,items:[]}})
+ }
+}
+process.stdin.on('end',()=>process.exit())
+for await(const line of readline.createInterface({input:process.stdin})){
+ if(!line.trim())continue
+ const payload=JSON.parse(line)
+ const {type,method,request_id,request,message,id,params:p}=payload
+ log({event:method||type})
+ if(stream){
+  if(type==='control_request'){
+   const init=request.subtype==='initialize'
+   out({type:'control_response',response:{subtype:'success',request_id,response:init?{commands:[],models:[{value:'default',displayName:'Default',description:''}],account:{},output_style:'default',available_output_styles:['default']}: {}}})
+   if(init)frame({type:'system',subtype:'init',model:'default',cwd:process.cwd(),tools:[],mcp_servers:[],permissionMode:'default',slash_commands:[],apiKeySource:'none',output_style:'default'})
+  }
+  if(type==='user')out({...payload,isReplay:true})
+  if(type==='user')await turn(typeof message.content==='string'?message.content:message.content.map(x=>x.text).join(''))
+ }else if(id!=null){
+  if(method==='initialize' && mode()==='before'){log({event:'held-start'});continue}
+  if(method==='turn/start'){await turn(p.input.map(x=>x.text||'').join(''),id);continue}
+  if(method==='thread/resume')threadId=p.threadId
+  const thread={id:threadId,status:{type:'idle'},turns:[],cwd:process.cwd(),preview:'',modelProvider:'mock',createdAt:1,updatedAt:1}
+  let result={data:[],nextCursor:null}
+  if(method==='initialize')result={userAgent:'fixture/0.177.3'}
+  if(['thread/start','thread/resume','thread/read'].includes(method))result={thread,model:'default',cwd:process.cwd(),approvalPolicy:'never',sandbox:{type:'dangerFullAccess'}}
+  if(method==='thread/backgroundTerminals/list'&&server)result.data=[terminal]
+  if(method==='account/rateLimits/read')result={rateLimits:limits(fs.existsSync(dir+'/limit.flag')&&fs.readFileSync(dir+'/limit.flag','utf8').includes(account)?100:5)}
+  if(method==='account/read')result={account:{type:'@4_lower@',email:'fake-'+account.toLowerCase()+'@example.invalid',planType:'plus'},requires@3_title@Auth:false}
+  if(method==='config/read')result={config:{},origins:{}}
+  out({id,result})
+ }
+}

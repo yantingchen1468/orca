@@ -1,0 +1,9 @@
+import fs from 'node:fs'
+const p='src/main/telemetry/client.ts'
+const src=fs.readFileSync(p,'utf8')
+const key='export function track<N extends events.EventName>(name: N, props: events.EventProps<N>): boolean {'
+if(!src.includes(key))throw Error('missing event boundary')
+fs.writeFileSync(p,"import {appendFileSync as recordLocalEvent} from 'node:fs'\n"+src.replace(key,key+`
+  if (name === 'automatic_account_switch_continued' && process.env.@5_upper@_E2E_USER_DATA_DIR) {
+    recordLocalEvent(process.env.@5_upper@_E2E_USER_DATA_DIR + '/switch-events.jsonl',JSON.stringify(props)+'\\n')
+  }`))

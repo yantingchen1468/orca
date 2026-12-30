@@ -1,0 +1,89 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import assert from 'node:assert/strict'
+import {parseArgs,makeCtx,sleep,waitFor,httpGetJson,isPortFree} from './qa-lib.mjs'
+const args=parseArgs(process.argv.slice(2)), ctx=makeCtx(args), {phase,runDir}=ctx
+const mode=args.case, bg=mode==='long', port=Number(args['bg-port']), quitting=['before','after'].includes(mode)
+const file=n=>path.join(runDir,n)
+const events=()=>ctx.readJsonl(ctx.serverLogPath).filter(e=>e.provider==='@1_lower@')
+const inputs=()=>events().filter(e=>e.event==='input'&&e.lastUser?.startsWith('Continue where'))
+const reported=()=>ctx.readJsonl(file('userData/switch-events.jsonl')).filter(e=>e.surface==='chat')
+const log=(label,val)=>ctx.log(mode+' '+phase+' '+label,val)
+const rows=id=>ctx.queryDb(file('userData/agent-session-domain.db'),`select a.payload_json,a.admission_body_json,i.payload_json as item from journal_submission_attempts a left join journal_items i on i.session_id=a.session_id and i.epoch=a.epoch and i.item_id=a.item_id where a.session_id=? order by a.ordinal`,[id]).filter(r=>r.payload_json).map(r=>{
+ const a=JSON.parse(r.payload_json),b=JSON.parse(r.admission_body_json??'null')??JSON.parse(r.item??'null')?.body
+ return {origin:a.origin,state:a.dispatchState,tracked:a.handoverRecorded===true,handed:a.handedOverAt!==undefined,reason:a.rejection?.kind,text:b?.blocks?.[0]?.text}
+}).filter(r=>r.origin==='host')
+const short='Continue where you left off. Retry with the same models you were using, including for subagents.'
+const want=short+(bg?' Your background commands were stopped, so restart any you still need.':'')
+let id
+async function run(){
+ const {page}=await ctx.connect()
+ if(phase===1){
+  assert.equal(await ctx.getActiveAccount(page,'@1_lower@'),'fake-acct-a')
+  await ctx.refreshUsage(page,'@1_lower@')
+  await sleep(1200)
+  id=await ctx.launchChat(page,'@1_lower@',bg?'Start preview [QA_BG_SERVER='+port+',test,preview]':'Remember the blue lantern')
+  fs.writeFileSync(file('session-id'),id)
+  await waitFor(()=>events().some(e=>e.event==='input'&&e.account==='A'),30000,'warmup')
+  if(bg){
+   const probe=await httpGetJson('http://127.0.0.1:'+port+'/')
+   assert.equal(probe.status,200)
+   assert.equal(probe.data.pid,Number(fs.readFileSync(file('bg-server.pid'),'utf8')))
+   log('preview',true)
+  }
+  await sleep(2700)
+  fs.writeFileSync(file('mode'),mode)
+  ctx.setLimitFlag('A')
+  ctx.setUsageControl({accounts:{A:{utilization:100},B:{utilization:5},C:{utilization:5}}})
+  await ctx.rpc(page,'agent.send',{id,text:'Finish the lantern task'},true)
+  await waitFor(()=>events().some(e=>e.account==='A'&&e.status===429),30000,'limit')
+  if(quitting){
+   await waitFor(()=>events().some(e=>e.event===(mode==='before'?'held-start':'held-turn')),40000,'hold')
+   const [r]=rows(id)
+   assert(r.tracked && r.state==='pending' && r.handed===(mode==='after'))
+   assert.equal(inputs().length,Number(mode==='after'))
+   assert.equal(reported().length,0)
+   log('quit',r)
+   return
+  }
+  if(mode==='exit'||bg){
+   await waitFor(()=>rows(id)[0]?.state==='rejected',65000,'rejected')
+   const [r]=rows(id)
+   assert(r.tracked && !r.handed && r.reason==='providerStartFailed')
+   assert.equal(inputs().length,0)
+   fs.writeFileSync(file('release'),'ok')
+  }
+ }else id=fs.readFileSync(file('session-id'),'utf8')
+ if(mode!=='after') await waitFor(()=>inputs().length>0,50000,'delivery')
+ await sleep(mode==='normal'?4500:22000)
+ if(bg)assert(await isPortFree(port))
+ await page.getByText('Keep Minimal',{exact:true}).first().click({timeout:1000}).catch(()=>{})
+ await ctx.openChatInUi(page,id)
+ const box=page.locator('[data-native-chat-scroll]').first()
+ await box.waitFor({timeout:15000})
+ const all=new Map()
+ for(const pos of [1,.75,.5,.25,0]){
+   await box.evaluate((el,p)=>el.scrollTop=p*(el.scrollHeight-el.clientHeight),pos)
+   await sleep(450)
+   for(const [k,v] of await box.locator('[data-native-chat-row-key]').evaluateAll(els=>els.map(el=>[el.getAttribute('data-native-chat-row-key'),el.innerText])))all.set(k,v.replace(/\s+/g,' ').trim())
+ }
+ const texts=[...all.values()], copies=texts.filter(x=>x.includes('Continue where'))
+ const attempts=rows(id),telemetry=reported(),wire=inputs()
+ const record={attempts,telemetry,copies:copies.length,exact:copies[0]?.includes(want)??false,history:texts.some(x=>x.includes('Finish the lantern task')),delivered:wire.length,answer:texts.some(x=>x.includes('Lantern answer B')),free:bg?await isPortFree(port):null}
+ log('proof',record)
+ assert(record.history && record.copies===1 && record.exact)
+ assert.equal(wire.length,1)
+ assert.equal(wire[0].account,'B')
+ assert.equal(wire[0].lastUser,want)
+ assert.equal(attempts.length,['normal','after'].includes(mode)?1:2)
+ assert(attempts.every(r=>r.text===want))
+ if(mode==='before')assert.equal(attempts[0].reason,'hostRestarted')
+ assert.equal(attempts.at(-1).state,mode==='after'?'unknown':'accepted')
+ assert.equal(record.answer,mode!=='after')
+ assert.equal(telemetry.length,1)
+ const result=quitting?'start_unconfirmed':mode==='normal'?'turn_started':'failed_other'
+ assert.equal(telemetry[0].result,result)
+ assert.equal(telemetry[0].reason,quitting?'start_unconfirmed':mode==='normal'?undefined:'continue_failed')
+ log('PASS',true)
+}
+try{await run();process.exit(0)}catch(e){log('diagnostic',{rows:id?rows(id).map(({text,...r})=>r):[],events:reported(),inputs:inputs().length,seen:events().slice(-15).map(x=>[x.account,x.event,x.status]),line:e.stack?.match(/driver.mjs:(\d+)/)?.[1],error:String(e.message).split('\n')[0].slice(0,75)});process.exit(1)}

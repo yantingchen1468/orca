@@ -1,0 +1,71 @@
+set -euo pipefail
+suite="$(cd "$(dirname "$0")" && pwd)"
+bin="$(command -v node)"
+app="node_modules/electron/dist/Electron.app/Contents/MacOS/Electron"
+root="$RUNNER_TEMP/session-$1"
+mkdir -p "$root/tmp"
+export TMPDIR="$root/tmp" FIXTURE_DIR="$root" @5_upper@_BACKGROUND_LAUNCH=1 @5_upper@_DISABLE_MACOS_LOGIN_SHELL=1
+echo init >> "$root/steps"
+trap 'echo "setup-failed line $LINENO" >> "$root/steps"' ERR
+export OPENSSL="/opt/homebrew/opt/openssl@3/bin/openssl"
+test -x "$OPENSSL" || export OPENSSL="$(command -v openssl)"
+export PATH="$root/bin:$PWD/out/cli:$(dirname "$bin"):/usr/bin:/bin:/usr/sbin:/sbin"
+for mode in stream response; do
+  printf '#!/bin/sh\nexport FIXTURE_DIR="%s"\nexec "%s" "%s/protocol.mjs" "%s" "$@"\n' "$root" "$bin" "$suite" "$mode" > "$root/$mode"
+  chmod 755 "$root/$mode"
+done
+key="$root/test.keychain-db"
+echo create >> "$root/steps"
+security create-keychain -p fixture "$key"
+security unlock-keychain -p fixture "$key"
+security set-keychain-settings -lut 3600 "$key"
+security list-keychains -d user -s "$key"
+security default-keychain -d user -s "$key"
+echo prepare >> "$root/steps"
+node "$suite/prepare-run.mjs" "$root" 9451 "$root/response" "$root/stream" "$HOME"
+for x in agy antigravity gemini opencode cursor-agent copilot pi grok; do printf '#!/bin/sh\nexit 1\n' > "$root/bin/$x";chmod 755 "$root/bin/$x"; done
+echo prepared >> "$root/steps"
+for profile in "$root"/userData/@0_lower@-profiles/*/home; do
+  hash="$(printf %s "$profile" | shasum -a 256 | cut -c1-8)"
+  service="@0_title@ Code-credentials-$hash"
+  item="$(node -p 'JSON.stringify(require(process.argv[1]))' "$profile/.credentials.json")"
+  security add-generic-password -U -a "$USER" -s "$service" -w "$item" -A "$key"
+  echo added >> "$root/steps"
+  test "$(security find-generic-password -a "$USER" -s "$service" -w)" = "$item"
+done
+echo keychain-ok >> "$root/steps"
+node "$suite/limit-server.mjs" 9451 "$root/limit.flag" "$root/server.jsonl" "$root/telemetry.jsonl" "$root/usage-control.json" &
+mock=$!
+node "$suite/sink-proxy.mjs" 9452 "$root/sink.log" 9451 "$root/tmp" &
+sink=$!
+cleanup(){
+  if [ -n "${pid:-}" ];then kill "$pid" || true;fi
+  kill "$mock" "$sink" || true
+}
+trap cleanup EXIT
+export @5_upper@_E2E_USER_DATA_DIR="$root/userData" @5_upper@_E2E_HOME_DIR="$HOME"
+export @0_upper@_CONFIG_DIR="$root/home/.@0_lower@" @1_upper@_HOME="$root/home/.@1_lower@"
+export USERPROFILE="$root/home" XDG_CONFIG_HOME="$root/home/.config" XDG_CACHE_HOME="$root/home/.cache" XDG_DATA_HOME="$root/home/.local/share" XDG_STATE_HOME="$root/home/.local/state"
+export MOCK_@3_upper@_KEY="fixture" DO_NOT_TRACK=1 DISABLE_AUTOUPDATER=1
+export HTTP_PROXY=http://127.0.0.1:9452 HTTPS_PROXY=http://127.0.0.1:9452 NO_PROXY=127.0.0.1,localhost
+export NODE_EXTRA_CA_CERTS="$root/tmp/usage-proxy.crt" SSL_CERT_FILE="$root/tmp/usage-proxy.crt"
+unset CI
+boots=1
+if [[ "$1" = before || "$1" = after ]]; then boots=2; fi
+for boot in $(seq 1 "$boots"); do
+  if [ "$boot" = 2 ]; then touch "$root/release"; fi
+  test "$(security find-generic-password -a "$USER" -s "$service" -w)" = "$item"
+  echo "boot $boot" >> "$root/steps"
+  "$app" "$PWD" --user-data-dir="$root/userData" --remote-debugging-port=9450 --remote-debugging-address=127.0.0.1 --password-store=basic --use-mock-keychain --ignore-certificate-errors --proxy-server="$HTTP_PROXY" --proxy-bypass-list="localhost,127.0.0.1" > "$root/app-$boot" 2>&1 &
+  pid=$!
+  for i in {1..40}; do kill -0 "$pid" || exit 2; curl -fsS http://127.0.0.1:9450/json/version >/dev/null && break; sleep 1;done
+  node "$suite/driver.mjs" --pw-root "$PWD" --run-dir "$root" --agent @1_lower@ --case "$1" --cdp-port 9450 --phase "$boot" --suite-dir "$suite" --bg-port 9453
+  node -e "require('playwright-core').chromium.connectOverCDP('http://127.0.0.1:9450').then(async b=>{await (await b.newBrowserCDPSession()).send('Browser.close').catch(()=>{});process.exit()})"
+  wait "$pid"
+  pid=
+  sudo pfctl -d 2>/dev/null
+  sleep 9
+  sudo pfctl -e 2>/dev/null
+  if nc -z -G 2 1.1.1.1 443; then exit 3; fi
+  echo 'quit' >> "$root/steps"
+done

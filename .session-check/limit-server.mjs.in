@@ -1,0 +1,249 @@
+#!/usr/bin/env node
+
+
+
+
+
+import http from 'node:http'
+import net from 'node:net'
+import zlib from 'node:zlib'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+
+const [portArg, flagPath, logPath, telemetryLogArg, usageControlArg] = process.argv.slice(2)
+if (!portArg || !flagPath || !logPath) {
+  console.error('Usage: node limit-server.mjs <port> <flagPath> <logPath> [telemetryLogPath] [usageControlPath]')
+  process.exit(2)
+}
+const port = Number(portArg)
+const runDir = dirname(logPath)
+const reqDir = join(runDir, 'requests')
+mkdirSync(reqDir, { recursive: true })
+const telemetryLogPath = telemetryLogArg || join(runDir, 'telemetry.jsonl')
+const usageControlPath = usageControlArg || join(runDir, 'usage-control.json')
+const BASE_RESET_AT = Math.floor(Date.now() / 1000) + 3600
+let reqSeq = 0
+
+function logEntry(entry) {
+  appendFileSync(logPath, `${JSON.stringify({ at: new Date().toISOString(), ...entry })}\n`)
+}
+
+function logTelemetry(entry) {
+  appendFileSync(telemetryLogPath, `${JSON.stringify({ at: new Date().toISOString(), ...entry })}\n`)
+}
+
+function readUsageControl() {
+  if (!usageControlPath || !existsSync(usageControlPath)) return null
+  try {
+    return JSON.parse(readFileSync(usageControlPath, 'utf8'))
+  } catch {
+    return null
+  }
+}
+
+function decodeJwtPayload(token) {
+  const parts = String(token || '').split('.')
+  if (parts.length !== 3) return null
+  try {
+    return JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'))
+  } catch {
+    return null
+  }
+}
+
+function classifyTag(raw) {
+  if (!raw || typeof raw !== 'string') return null
+  const s = raw.toLowerCase()
+  if (
+    s.includes('fake-acct-a') ||
+    s.includes('acct_fake_a') ||
+    s.includes('qa-fake-oauth-a') ||
+    s.includes('qa-@0_lower@-a') ||
+    s.includes('qa-@1_lower@-a') ||
+    s.includes('fake-a@') ||
+    s.endsWith('-a') ||
+    s.endsWith('_a')
+  )
+    return 'A'
+  if (
+    s.includes('fake-acct-b') ||
+    s.includes('acct_fake_b') ||
+    s.includes('qa-fake-oauth-b') ||
+    s.includes('qa-@0_lower@-b') ||
+    s.includes('qa-@1_lower@-b') ||
+    s.includes('fake-b@') ||
+    s.endsWith('-b') ||
+    s.endsWith('_b')
+  )
+    return 'B'
+  if (
+    s.includes('fake-acct-c') ||
+    s.includes('acct_fake_c') ||
+    s.includes('qa-fake-oauth-c') ||
+    s.includes('qa-@0_lower@-c') ||
+    s.includes('qa-@1_lower@-c') ||
+    s.includes('fake-c@') ||
+    s.endsWith('-c') ||
+    s.endsWith('_c')
+  )
+    return 'C'
+  return null
+}
+
+function limitedAccountsFromFlag() {
+  if (!flagPath || !existsSync(flagPath)) return new Set()
+  let raw = ''
+  try {
+    raw = readFileSync(flagPath, 'utf8').trim().toUpperCase()
+  } catch {
+    raw = ''
+  }
+  if (!raw || raw === '1' || raw === 'TRUE') return new Set(['A'])
+  const parts = raw
+    .split(/[,\s]+/)
+    .map((p) => p.trim())
+    .filter((p) => p === 'A' || p === 'B' || p === 'C')
+  return parts.length > 0 ? new Set(parts) : new Set(['A'])
+}
+
+function identifyAccount(req) {
+  const @1_lower@Home = req.headers['x-qa-@1_lower@-home']
+  const from@1_title@Home = classifyTag(Array.isArray(@1_lower@Home) ? @1_lower@Home[0] : @1_lower@Home)
+  if (from@1_title@Home) return from@1_title@Home
+
+  const @4_lower@Acct = req.headers['@4_lower@-account-id']
+  const fromHeader = classifyTag(Array.isArray(@4_lower@Acct) ? @4_lower@Acct[0] : @4_lower@Acct)
+  if (fromHeader) return fromHeader
+
+  const auth = req.headers.authorization
+  const authStr = Array.isArray(auth) ? auth[0] : auth
+  const bearer = authStr ? authStr.replace(/^Bearer\s+/i, '').trim() : ''
+  const fromBearer = classifyTag(bearer)
+  if (fromBearer) return fromBearer
+
+  const jwt = decodeJwtPayload(bearer)
+  if (jwt) {
+    const authClaim = jwt['https://api.@3_lower@.com/auth'] ?? {}
+    for (const candidate of [authClaim.@4_lower@_account_id, jwt.email, jwt.sub]) {
+      const tag = classifyTag(candidate)
+      if (tag) return tag
+    }
+  }
+
+  const apiKey = req.headers['x-api-key']
+  const fromKey = classifyTag(Array.isArray(apiKey) ? apiKey[0] : apiKey)
+  if (fromKey) return fromKey
+
+  return 'unknown'
+}
+
+function getEffectiveLimit(account, ctrl) {
+  const nowSec = Math.floor(Date.now() / 1000)
+  const limitedSet = limitedAccountsFromFlag()
+  const acctCtrl = ctrl?.accounts?.[account]
+  const resetAtSec = Number(acctCtrl?.resetAtSec ?? ctrl?.resetAtSec) || BASE_RESET_AT
+  const resetPassed = resetAtSec <= nowSec
+  if (resetPassed) {
+    return { limited: false, pct: 5, resetAtSec: nowSec + 3600 }
+  }
+  if (typeof acctCtrl?.utilization === 'number') {
+    return { limited: acctCtrl.utilization >= 100, pct: acctCtrl.utilization, resetAtSec }
+  }
+  const limited = limitedSet.has(account)
+  return { limited, pct: limited ? 100 : 5, resetAtSec }
+}
+
+const server = http.createServer((req, res) => {
+  const chunks = []
+  req.on('data', (c) => chunks.push(c))
+  req.on('end', () => {
+    const rawBuf = Buffer.concat(chunks)
+    const urlPath = (req.url || '/').split('?')[0]
+
+    const account = identifyAccount(req)
+    const ctrl = readUsageControl()
+    const lim = getEffectiveLimit(account, ctrl)
+
+    if (req.method === 'GET' && (urlPath.includes('/wham/usage') || urlPath.endsWith('/usage'))) {
+      const is@0_title@Usage = urlPath.includes('/api/oauth/usage')
+      const providerKey = is@0_title@Usage ? '@0_lower@' : '@1_lower@'
+      logEntry({
+        provider: providerKey,
+        method: req.method,
+        url: urlPath,
+        account,
+        status: 200,
+        limited: lim.limited,
+        pct: lim.pct,
+        resetAtSec: lim.resetAtSec,
+        lastUser: ''
+      })
+      if (is@0_title@Usage) {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            five_hour: { utilization: lim.pct, resets_at: new Date(lim.resetAtSec * 1000).toISOString() },
+            seven_day: { utilization: 5, resets_at: new Date((lim.resetAtSec + 86400) * 1000).toISOString() }
+          })
+        )
+        return
+      }
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(
+        JSON.stringify({
+          plan_type: 'plus',
+          rate_limit: {
+            primary_window: {
+              used_percent: lim.pct,
+              limit_window_seconds: 18000,
+              reset_at: lim.resetAtSec,
+              reset_after_seconds: Math.max(1, lim.resetAtSec - Math.floor(Date.now() / 1000))
+            },
+            secondary_window: {
+              used_percent: 5,
+              limit_window_seconds: 604800,
+              reset_at: lim.resetAtSec + 86400,
+              reset_after_seconds: 86400
+            }
+          }
+        })
+      )
+      return
+    }
+
+    if (req.method === 'GET' && /\/accounts\/check\b/.test(urlPath)) {
+      const acctId =
+        req.headers['@4_lower@-account-id'] ||
+        (account === 'C' ? 'acct_fake_c' : account === 'B' ? 'acct_fake_b' : 'acct_fake_a')
+      const origin = `http://127.0.0.1:${port}`
+      const entry = {
+        account_id: acctId,
+        id: acctId,
+        name: null,
+        structure: 'personal',
+        plan_type: 'plus',
+        is_deactivated: false,
+        can_access_with_session: true,
+        is_fedramp_compliant_workspace: false,
+        workspace_backend_origin: origin
+      }
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(
+        JSON.stringify({
+          accounts: { [acctId]: { ...entry, account: entry, features: [], entitlement: {} } },
+          workspace_backend_origin: origin,
+          account_ordering: [acctId]
+        })
+      )
+      return
+    }
+
+    logEntry({ provider: 'other', method: req.method, url: urlPath, account, status: 404, limited: false, lastUser: '' })
+    res.writeHead(404, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ error: 'not_found', path: urlPath }))
+  })
+})
+
+server.listen(port, '127.0.0.1', () => {
+  logEntry({ event: 'listening', port, flagPath, telemetryLogPath, usageControlPath })
+})
