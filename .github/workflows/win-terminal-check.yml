@@ -75,20 +75,24 @@ jobs:
             $vi = (Get-Item -LiteralPath $orca).VersionInfo
             $sig = Get-AuthenticodeSignature -LiteralPath $orca
             $setupSig = Get-AuthenticodeSignature -LiteralPath $exe
-            $rec = "$label sha256=$actual256 sha512=$actual512 fileVer=$($vi.FileVersion) prodVer=$($vi.ProductVersion) setupSig=$($setupSig.Status) appSig=$($sig.Status) hostSha256=$host256"
+            $asar = Join-Path $outDir 'resources\app.asar'
+            $asarVer = (& node -e "const fs=require('fs'),fd=fs.openSync(process.argv[1],'r'),h=Buffer.alloc(16);fs.readSync(fd,h,0,16,0);const hdrLen=h.readUInt32LE(12),hb=Buffer.alloc(hdrLen);fs.readSync(fd,hb,0,hdrLen,16);const j=JSON.parse(hb.toString('utf8')),e=j.files['package.json'],base=8+h.readUInt32LE(4),b=Buffer.alloc(e.size);fs.readSync(fd,b,0,e.size,base+Number(e.offset));fs.closeSync(fd);console.log(JSON.parse(b.toString('utf8')).version)" $asar).Trim()
+            $rec = "$label sha256=$actual256 sha512=$actual512 asarVer=$asarVer fileVer=$($vi.FileVersion) prodVer=$($vi.ProductVersion) setupSig=$($setupSig.Status) appSig=$($sig.Status) hostSha256=$host256"
             Add-Content -Path evidence\checksum.txt -Value $rec
-            return @{ orca = $orca; host = $hostBin; prodVer = $vi.ProductVersion; fileVer = $vi.FileVersion }
+            return @{ orca = $orca; host = $hostBin; prodVer = $vi.ProductVersion; fileVer = $vi.FileVersion; asarVer = $asarVer }
           }
 
           $v = '1.4.328-hourly.202612300801'
           $cur = Unpack-And-Verify "https://github.com/stablyai/orca-hourly/releases/download/v$v" 'e5656d581b77bd4e1dd83adf5459f6a85e705081a5e7f46bdf710fab69bd3e0d' 'pkg' 'current'
-          Set-Content -Path evidence\version.txt -Value "expected=$v prodVer=$($cur.prodVer) fileVer=$($cur.fileVer)"
+          if ($cur.asarVer -ne $v) { throw "current version mismatch: got $($cur.asarVer) expected $v" }
+          Set-Content -Path evidence\version.txt -Value "expected=$v asarVer=$($cur.asarVer) prodVer=$($cur.prodVer) fileVer=$($cur.fileVer)"
           Add-Content -Path $env:GITHUB_ENV -Value "ORCA_BIN=$($cur.orca)"
           Add-Content -Path $env:GITHUB_ENV -Value "TERM_HOST_BIN=$($cur.host)"
 
           if ($env:NEED_OLD -eq '1') {
             $prev = Unpack-And-Verify 'https://github.com/stablyai/orca/releases/download/v1.4.327' '6a28720fcc6c147d77760b6a1737f7894b121107bdfa073e88977d9d0d021b80' 'previous' 'previous'
-            Set-Content -Path evidence\previous.txt -Value "expected=1.4.327 prodVer=$($prev.prodVer) fileVer=$($prev.fileVer)"
+            if ($prev.asarVer -ne '1.4.327') { throw "previous version mismatch: got $($prev.asarVer)" }
+            Set-Content -Path evidence\previous.txt -Value "expected=1.4.327 asarVer=$($prev.asarVer) prodVer=$($prev.prodVer) fileVer=$($prev.fileVer)"
             Add-Content -Path $env:GITHUB_ENV -Value "PREV_ORCA_BIN=$($prev.orca)"
             Add-Content -Path $env:GITHUB_ENV -Value "PREV_TERM_HOST_BIN=$($prev.host)"
           }
@@ -1642,12 +1646,9 @@ jobs:
                 }
               }
               graceful = this.child.exitCode === 0
-              if (this.browser) {
-                await this.browser.close().catch(() => {})
-                this.browser = null
-                this.page = null
-                this.cdp = null
-              }
+              this.browser = null
+              this.page = null
+              this.cdp = null
               await sleep(1000)
               let left = this.listRunProcesses()
               const cleaned = left.map((p) => `${p.pid}:${p.name}`)
@@ -1669,7 +1670,7 @@ jobs:
             async hardKill(deadline = 0) {
               const appPid = this.child?.pid || 0
               if (this.browser) {
-                await this.browser.close().catch(() => {})
+                await Promise.race([this.browser.close().catch(() => {}), sleep(1500)])
                 this.browser = null
                 this.page = null
                 this.cdp = null
@@ -1722,14 +1723,14 @@ jobs:
                         count++
                       }
                     }
+                    return count
+                  })
+                  .catch(() => 0)
           END_FIXTURE
       - name: Prepare terminal fixture
         shell: bash
         run: |
           cat >> drive.mjs <<'END_FIXTURE'
-                    return count
-                  })
-                  .catch(() => 0)
                 const dialogs = await this.page.locator('[role="dialog"]:visible').all().catch(() => [])
                 let closedDlg = 0
                 for (const dlg of dialogs) {
@@ -2129,12 +2130,12 @@ jobs:
             const launchInfo = await env.launch(bootLabel, opts.binOverride || null)
             try {
               await sleep(2500)
+              const ptys = await env.wakeTerminals(1, 35_000)
           END_FIXTURE
       - name: Prepare terminal fixture
         shell: bash
         run: |
           cat >> drive.mjs <<'END_FIXTURE'
-              const ptys = await env.wakeTerminals(1, 35_000)
               if (ptys.length < 1) throw new Error(`${bootLabel}: expected 1 PTY, got 0`)
               const pty = ptys.find((p) => p.paneKey === tracked.paneKey) || ptys[0]
               const m = `${env.name.toUpperCase()}_${bootLabel}_${crypto.randomBytes(2).toString('hex')}`
@@ -2485,9 +2486,34 @@ jobs:
                 (await env.page.evaluate(() => window.api.session.get())).sleepingAgentSessionsByPaneKey || {}
               )[0]
               if (saved) {
-                await env.rpc('worktree.activate', { worktree: 'id:' + saved.worktreeId, navigation: 'caller' })
-                await sleep(2500)
+                await env.rpc('worktree.activate', { worktree: 'id:' + saved.worktreeId, navigation: 'caller' }).catch(() => {})
+                await sleep(1800)
               }
+              if (!(await env.page.locator('[data-tab-id]:visible').count().catch(() => 0))) {
+                await env.page.locator('[data-worktree-id]').filter({ hasText: 'main' }).first().click({ force: true, timeout: 3000 }).catch(() => {})
+                await sleep(1500)
+                if (!(await env.page.locator('[data-tab-id]:visible').count().catch(() => 0))) {
+                  await env.page.getByText('main', { exact: true }).first().click({ force: true, timeout: 3000 }).catch(() => {})
+                  await sleep(1500)
+                }
+              }
+              const wakeBtn = env.page.locator('[data-terminal-sleeping-pane] button:visible, button:visible').filter({ hasText: /Resume this terminal|Wake terminal|Resume terminal|^Wake$|^Resume$/i }).first()
+              if (await wakeBtn.isVisible().catch(() => false)) {
+                await wakeBtn.click({ force: true }).catch(() => {})
+                await sleep(2500)
+              } else {
+                const tab = env.page.locator('[data-tab-id]:visible').first()
+          END_FIXTURE
+      - name: Prepare terminal fixture
+        shell: bash
+        run: |
+          cat >> drive.mjs <<'END_FIXTURE'
+                if (await tab.isVisible().catch(() => false)) {
+                  await tab.click({ position: { x: 34, y: 13 }, force: true, timeout: 2000 }).catch(() => {})
+                  await sleep(2500)
+                }
+              }
+              await sleep(1500)
               await env.snap('c7-removed-wake.png')
               const notices = await env.readNotices()
               const ptysAfter = await env.ptys()
@@ -2514,11 +2540,6 @@ jobs:
                 wakeRes,
                 notices,
                 ptysAfter: ptysAfter.length,
-          END_FIXTURE
-      - name: Prepare terminal fixture
-        shell: bash
-        run: |
-          cat >> drive.mjs <<'END_FIXTURE'
                 codexAfter,
                 turnsAfter,
                 stop,
@@ -2879,6 +2900,11 @@ jobs:
                 await env.prepare(['--initial-account', 'null'])
                 const l1 = await env.launch('prev-sys-seed', PREV_ORCA_BIN)
                 await env.addRepo()
+          END_FIXTURE
+      - name: Prepare terminal fixture
+        shell: bash
+        run: |
+          cat >> drive.mjs <<'END_FIXTURE'
                 const m1 = `H1B_T1_${crypto.randomBytes(2).toString('hex')}`
                 const p = await env.launchCodexPane(m1, 'H1b prev start on System')
                 await env.selectAccountAPI('fake-acct-b')
@@ -2905,11 +2931,6 @@ jobs:
                   ...b,
                   sink: env.checkSinkClean(),
                   pass:
-          END_FIXTURE
-      - name: Prepare terminal fixture
-        shell: bash
-        run: |
-          cat >> drive.mjs <<'END_FIXTURE'
                     b.stop.graceful &&
                     b.turn.account === 'B' &&
                     String(b.turn.codexHome || '').includes('fake-acct-b') &&
@@ -3250,6 +3271,11 @@ jobs:
               const lastStage = stages.at(-1)
               const p = lastStage.ptys.find((x) => x[1] === seedA.paneKey) ?? lastStage.ptys.at(-1)
               const result = live && p ? await env.doTurn(p[0], p[1], `H3_TAB_${crypto.randomBytes(2).toString('hex')}`, [seedA.m1, seedA.m2], 'H3 after tab switch') : null
+          END_FIXTURE
+      - name: Prepare terminal fixture
+        shell: bash
+        run: |
+          cat >> drive.mjs <<'END_FIXTURE'
               if (result) await env.snap('h3-recovered.png')
               const stop = await env.stopGraceful()
               const recordsAfter = env.inspectOrcaRecords()
@@ -3298,12 +3324,11 @@ jobs:
           }
 
           async function main() {
+            setTimeout(() => {
+              log('CASE WATCHDOG TIMEOUT')
+              process.exit(2)
+            }, 900_000).unref()
             const keys = casesFilter && casesFilter.length ? casesFilter : ['c1']
-          END_FIXTURE
-      - name: Prepare terminal fixture
-        shell: bash
-        run: |
-          cat >> drive.mjs <<'END_FIXTURE'
             const results = {}
             for (const k of keys) {
               const fn = RUNNERS[k]
