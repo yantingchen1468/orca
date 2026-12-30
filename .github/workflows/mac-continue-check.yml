@@ -20,7 +20,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          fetch-depth: 5
+          fetch-depth: 7
           persist-credentials: false
           show-progress: false
       - name: Select source

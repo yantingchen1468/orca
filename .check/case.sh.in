@@ -45,7 +45,7 @@ for boot in $(seq 1 "$boots");do
   if [[ -f $d/between-boots.mjs ]];then node "$d/between-boots.mjs" "$d";fi
  fi
  env -i HOME="$HOME" USER="$USER" SHELL=/bin/zsh LOGNAME="$USER" LANG=en_US.UTF-8 PATH="$d/bin:$PATH" \
-  __P71___BACKGROUND_LAUNCH=1 __P71___DISABLE_MACOS_LOGIN_SHELL=1 __P71___E2E_USER_DATA_DIR="$d/userData" __P71___E2E_HOME_DIR="$d/home" \
+  __P71___BACKGROUND_LAUNCH=1 __P71___DISABLE_MACOS_LOGIN_SHELL=1 __P71___E2E_USER_DATA_DIR="$d/userData" __P71___E2E_HOME_DIR="$HOME" \
   XDG_CONFIG_HOME="$d/home/.config" XDG_DATA_HOME="$d/home/.local/share" XDG_STATE_HOME="$d/home/.local/state" XDG_CACHE_HOME="$d/home/.cache" \
   __P01___CONFIG_DIR="$d/home/.__P00__" __P11___HOME="$d/home/.__P10__" MOCK___P31___KEY=fake-key-for-mock TMPDIR="$d/tmp" \
   __P01___CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_AUTOUPDATER=1 NODE_TLS_REJECT_UNAUTHORIZED=0 \
