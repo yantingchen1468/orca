@@ -12,13 +12,25 @@ const SEGMENT_MAX_BYTES = PENDING_OUTPUT_MAX_BYTES / 2
 const BASE_MAX_CHARS = 512 * 1024
 
 /** `base` is the screen the records continue from; null when they continue the previous take. */
-type Segment = { base: TerminalSnapshot | null; records: PendingOutputRecord[]; bytes: number }
+export type PendingOutputPart = { base: TerminalSnapshot | null; records: PendingOutputRecord[] }
+type Segment = PendingOutputPart & { bytes: number }
 
 const emptySegment = (base: TerminalSnapshot | null = null): Segment => ({
   base,
   records: [],
   bytes: 0
 })
+
+function toSegment({
+  base,
+  records
+}: {
+  base: TerminalSnapshot | null
+  records: readonly PendingOutputRecord[]
+}): Segment {
+  const bytes = records.reduce((sum, r) => sum + (r.kind === 'output' ? r.data.length : 8), 0)
+  return { base, records: records.slice(), bytes }
+}
 
 export class SessionPendingOutputBuffer {
   private older: Segment | null = null
@@ -38,17 +50,13 @@ export class SessionPendingOutputBuffer {
     pendingOutputRecords: readonly PendingOutputRecord[]
     pendingOutputSeq: number
     pendingOutputOverflowed: boolean
-    pendingOutputTail?: PendingOutputTail
+    pendingOutputParts?: readonly PendingOutputPart[]
   }): void {
     this.clear()
-    const { base, records } = state.pendingOutputTail ?? {
-      base: null,
-      records: state.pendingOutputRecords
-    }
-    this.newest = { base, records: records.slice(), bytes: 0 }
-    for (const r of this.newest.records) {
-      this.newest.bytes += r.kind === 'output' ? r.data.length : 8
-    }
+    const parts = state.pendingOutputParts ?? [{ base: null, records: state.pendingOutputRecords }]
+    const [newest, older] = parts.map(toSegment).toReversed()
+    this.older = older ?? null
+    this.newest = newest ?? emptySegment()
     this.seq = state.pendingOutputSeq
     this.overflowed = state.pendingOutputOverflowed
   }
@@ -122,6 +130,15 @@ export class SessionPendingOutputBuffer {
       console.warn('[history] screen capture failed:', error)
       return null
     }
+  }
+
+  /** The same as `overflowTail`, still in parts: joined, they would grow with every takeover. */
+  get overflowParts(): PendingOutputPart[] | undefined {
+    if (!this.overflowTail) {
+      return undefined
+    }
+    const parts = this.older?.base ? [this.older, this.newest] : [this.newest]
+    return parts.map(({ base, records }) => ({ base, records }))
   }
 
   /** The output kept from an overflow, with the screen it continues from. */

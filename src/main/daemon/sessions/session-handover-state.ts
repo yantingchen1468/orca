@@ -5,7 +5,8 @@ import { buildFreshShellViewportSequence } from '../../../shared/terminal/viewpo
 import { isRecord } from '#shared/validation/record'
 import { HeadlessEmulator } from '../emulation/headless-emulator'
 import type { DaemonLaunchNote } from '../protocol/daemon-launch-note-protocol'
-import type { PendingOutputRecord, PendingOutputTail } from '../protocol/daemon-rpc-contract'
+import type { PendingOutputRecord } from '../protocol/daemon-rpc-contract'
+import type { PendingOutputPart } from './session-pending-output'
 import type { RustPtySubprocessMeta } from './session-subprocess-handle'
 import type {
   BaseVisibleProjectionSnapshot,
@@ -33,7 +34,7 @@ export type OutputPlaneHandoverState = {
   pendingOutputSeq: number
   pendingOutputOverflowed: boolean
   /** What an overflow kept; older daemons omit it, and so does a bundle it does not fit. */
-  pendingOutputTail?: PendingOutputTail
+  pendingOutputParts?: PendingOutputPart[]
   historySeeded?: boolean
   historySeedShellPosition?: string
 }
@@ -77,7 +78,7 @@ export type OutputPlaneHandoverHydration = {
   pendingOutputRecords: PendingOutputRecord[]
   pendingOutputSeq: number
   pendingOutputOverflowed: boolean
-  pendingOutputTail?: PendingOutputTail
+  pendingOutputParts?: PendingOutputPart[]
   historySeeded?: boolean
   historySeedShellPosition?: string
 }
@@ -127,20 +128,30 @@ function isPendingOutputRecord(value: unknown): value is PendingOutputRecord {
   )
 }
 
-/** Hydration must not throw over it: that would cost the session its whole screen. */
-function isPendingOutputTail(value: unknown): value is PendingOutputTail {
-  if (!isRecord(value) || !isRecord(value.base) || !Array.isArray(value.records)) {
-    return false
-  }
-  const { base } = value
+function isScreen(base: unknown): boolean {
   return (
+    isRecord(base) &&
     typeof base.snapshotAnsi === 'string' &&
     typeof base.scrollbackAnsi === 'string' &&
     typeof base.rehydrateSequences === 'string' &&
     isRecord(base.modes) &&
     Number.isInteger(base.cols) &&
-    Number.isInteger(base.rows) &&
-    value.records.every(isPendingOutputRecord)
+    Number.isInteger(base.rows)
+  )
+}
+
+/** Hydration must not throw over it: that would cost the session its whole screen. */
+function arePendingOutputParts(value: unknown): value is PendingOutputPart[] {
+  return (
+    Array.isArray(value) &&
+    (value.length === 1 || value.length === 2) &&
+    value.every(
+      (part, index) =>
+        isRecord(part) &&
+        (isScreen(part.base) || (index === 1 && part.base === null)) &&
+        Array.isArray(part.records) &&
+        part.records.every(isPendingOutputRecord)
+    )
   )
 }
 
@@ -154,8 +165,8 @@ export function hydrateOutputPlaneHandoverState(
     pendingOutputRecords: serialized.pendingOutputRecords,
     pendingOutputSeq: serialized.pendingOutputSeq,
     pendingOutputOverflowed: serialized.pendingOutputOverflowed,
-    ...(serialized.pendingOutputOverflowed && isPendingOutputTail(serialized.pendingOutputTail)
-      ? { pendingOutputTail: serialized.pendingOutputTail }
+    ...(serialized.pendingOutputOverflowed && arePendingOutputParts(serialized.pendingOutputParts)
+      ? { pendingOutputParts: serialized.pendingOutputParts }
       : {}),
     historySeeded: serialized.historySeeded,
     historySeedShellPosition: serialized.historySeedShellPosition
@@ -211,7 +222,7 @@ export function buildOutputPlaneHandoverState(params: {
   pendingOutputRecords: readonly PendingOutputRecord[]
   pendingOutputSeq: number
   pendingOutputOverflowed: boolean
-  pendingOutputTail?: PendingOutputTail | undefined
+  pendingOutputParts?: PendingOutputPart[] | undefined
   historySeeded?: boolean
   historySeedShellPosition?: string
 }): OutputPlaneHandoverState | null {
@@ -225,7 +236,7 @@ export function buildOutputPlaneHandoverState(params: {
     pendingOutputRecords: params.pendingOutputRecords.slice(),
     pendingOutputSeq: params.pendingOutputSeq,
     pendingOutputOverflowed: params.pendingOutputOverflowed,
-    ...(params.pendingOutputTail ? { pendingOutputTail: params.pendingOutputTail } : {}),
+    ...(params.pendingOutputParts ? { pendingOutputParts: params.pendingOutputParts } : {}),
     ...(params.historySeeded !== undefined ? { historySeeded: params.historySeeded } : {}),
     ...(params.historySeedShellPosition !== undefined
       ? { historySeedShellPosition: params.historySeedShellPosition }

@@ -65,7 +65,7 @@ describe('idle emulator checkpoint suspension', () => {
     }
   })
 
-  it('keeps overflowed output, each line once, through two handovers before anyone reads it', () => {
+  it('keeps overflowed output, each line once and without growing, through handovers nobody reads between', () => {
     const options = { cols: 80, rows: 4, scrollback: 50, idleSuspendMs: null }
     const seq = { n: 0 }
     let plane = new SessionOutputPlane(options)
@@ -84,17 +84,18 @@ describe('idle emulator checkpoint suspension', () => {
     }
     try {
       emitLines(1, 40_000)
-      handOver()
-      emitLines(40_001, 40_100)
-      handOver()
-      emitLines(40_101, 40_200)
+      for (let from = 40_001; from < 90_000; from += 10_000) {
+        handOver()
+        emitLines(from, from + 9_999)
+      }
       const taken = plane.takePendingOutput(true, '', () => plane.getSnapshot(), true)
       const kept = (taken.overflowTail?.records ?? [])
         .map((record) => (record.kind === 'output' ? record.data : ''))
         .join('')
       const lines = [...kept.matchAll(/line-(\d+)-/g)].map((match) => Number(match[1]))
       expect(lines.length).toBeGreaterThan(10_000)
-      expect(lines).toEqual(lines.map((_, index) => 40_200 - lines.length + 1 + index))
+      expect(kept.length).toBeLessThan(2.1 * 1024 * 1024)
+      expect(lines).toEqual(lines.map((_, index) => 90_000 - lines.length + 1 + index))
     } finally {
       plane.disposeEmulator()
     }

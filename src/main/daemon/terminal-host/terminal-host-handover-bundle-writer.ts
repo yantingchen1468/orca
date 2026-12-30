@@ -26,7 +26,7 @@ async function writeAllHandoverText(
 }
 
 function withoutKeptOutput(record: HandoverSessionRecord): HandoverSessionRecord {
-  return { ...record, output: { ...record.output, pendingOutputTail: undefined } }
+  return { ...record, output: { ...record.output, pendingOutputParts: undefined } }
 }
 
 /** Resolves false when a session cannot be exported. */
@@ -46,7 +46,7 @@ export async function writeHandoverBundle(
       }
       const plain = JSON.stringify(withoutKeptOutput(record))
       let line = plain
-      if (record.output.pendingOutputTail && performance.now() < keepUntil) {
+      if (record.output.pendingOutputParts && performance.now() < keepUntil) {
         const full = JSON.stringify(record)
         const extra = Buffer.byteLength(full) - Buffer.byteLength(plain)
         if (keptBytes + extra <= maxKeptBytes) {
